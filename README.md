@@ -279,6 +279,8 @@ focusd is built for privacy by design:
 
 **Requirements:** Go **1.26.11 or newer**, Windows (the daemon only runs on Windows). NSIS is required to build the installer.
 
+Run `.\tests\windows-sandbox\run.ps1` from PowerShell on a host with Windows Sandbox enabled. It builds the current checkout, then checks startup choices, verified silent upgrades, notifications, and registry cleanup in a disposable guest.
+
 ```powershell
 git clone https://github.com/0xarchit/focusd.git
 cd focusd
