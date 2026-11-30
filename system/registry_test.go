@@ -16,7 +16,7 @@ func TestEnsureToastAppIDWritesRegistration(t *testing.T) {
 	keyPath := toastAppIDKeyBase + `\` + appID
 	t.Cleanup(func() { _ = registry.DeleteKey(registry.CURRENT_USER, keyPath) })
 
-	if err := EnsureToastAppID(appID, "Focusd Test", `C:\focusd.exe`); err != nil {
+	if err := EnsureToastAppID(appID, "Focusd Test", `C:\focusd-toast.png`); err != nil {
 		t.Fatalf("EnsureToastAppID: %v", err)
 	}
 
@@ -31,7 +31,7 @@ func TestEnsureToastAppIDWritesRegistration(t *testing.T) {
 		t.Errorf("DisplayName = %q (err %v); want %q", name, err, "Focusd Test")
 	}
 	icon, _, err := key.GetStringValue("IconUri")
-	if err != nil || icon != `C:\focusd.exe` {
-		t.Errorf("IconUri = %q (err %v); want %q", icon, err, `C:\focusd.exe`)
+	if err != nil || icon != `C:\focusd-toast.png` {
+		t.Errorf("IconUri = %q (err %v); want %q", icon, err, `C:\focusd-toast.png`)
 	}
 }

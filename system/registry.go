@@ -159,6 +159,8 @@ func EnsureToastAppID(appID, displayName, iconPath string) error {
 		if err := key.SetStringValue("IconUri", iconPath); err != nil {
 			log.Printf("WARN: failed to write toast icon path: %v", err)
 		}
+	} else if err := key.DeleteValue("IconUri"); err != nil && err != registry.ErrNotExist {
+		log.Printf("WARN: failed to clear stale toast icon path: %v", err)
 	}
 	return nil
 }

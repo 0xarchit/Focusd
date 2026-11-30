@@ -17,7 +17,6 @@ func ShowClockRecoveryNotification(ctx context.Context, state storage.ClockState
 	if state.Incident == nil {
 		return false
 	}
-	ensureToastAppID()
 	incident := *state.Incident
 	last := incident.LastSafe.Format(time.RFC3339)
 	current := incident.Current.WallUTC.Format(time.RFC3339)

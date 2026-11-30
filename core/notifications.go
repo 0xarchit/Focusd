@@ -5,6 +5,7 @@ import (
 	"context"
 	"focusd/system"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,14 +75,19 @@ func resetNotificationState() {
 // toasts whose AUMID is neither registered under Software\Classes\
 // AppUserModelId nor backed by a Start Menu shortcut: Show() succeeds and the
 // platform even logs delivery, yet nothing is ever displayed.
-func ensureToastAppID() {
-	iconPath, err := os.Executable()
+func ensureToastAppID() string {
+	iconPath, err := system.EnsureToastIcon()
 	if err != nil {
-		iconPath = ""
+		log.Printf("WARN: failed to prepare notification icon: %v", err)
 	}
 	if err := system.EnsureToastAppID(toastAUMID, toastDisplayName, iconPath); err != nil {
 		log.Printf("WARN: failed to register toast app id: %v", err)
 	}
+	if iconPath == "" {
+		return ""
+	}
+	iconURL := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(iconPath)}
+	return iconURL.String()
 }
 
 // toastProcess is a started PowerShell toast script. The process is started
@@ -120,7 +126,7 @@ func powershellExeIn(systemRoot string) string {
 func startToast(ctx context.Context, script string, env []string) *toastProcess {
 	cmd := exec.CommandContext(ctx, powershellExe(), "-NoProfile", "-NonInteractive",
 		"-WindowStyle", "Hidden", "-Command", script)
-	cmd.Env = env
+	cmd.Env = append(env, "FOCUS_TOAST_ICON="+ensureToastAppID())
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: notificationProcessWindowHidden}
 
 	tp := &toastProcess{
@@ -166,6 +172,12 @@ $xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
 $xml.LoadXml($env:FOCUS_TOAST_XML)
 $xml.GetElementsByTagName('text').Item(0).InnerText = $env:FOCUS_TITLE
 $xml.GetElementsByTagName('text').Item(1).InnerText = $env:FOCUS_MSG
+if ($env:FOCUS_TOAST_ICON) {
+    $image = $xml.CreateElement('image')
+    $image.SetAttribute('placement', 'appLogoOverride')
+    $image.SetAttribute('src', $env:FOCUS_TOAST_ICON)
+    [void]$xml.GetElementsByTagName('binding').Item(0).AppendChild($image)
+}
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 `
 
@@ -222,8 +234,6 @@ func showNotification(ctx context.Context, title, message string) bool {
 	if !notificationRateLimited() {
 		return false
 	}
-	ensureToastAppID()
-
 	t := truncateRunes(title, 200)
 	m := truncateRunes(message, 200)
 
@@ -239,8 +249,6 @@ func showNotificationWithAction(ctx context.Context, title, message string, call
 	if !notificationRateLimited() {
 		return false
 	}
-	ensureToastAppID()
-
 	t := truncateRunes(title, 200)
 	m := truncateRunes(message, 200)
 

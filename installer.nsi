@@ -174,6 +174,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\focusd.exe"
   Delete "$INSTDIR\focusd_daemon.exe"
+  Delete "$INSTDIR\focusd-toast.png"
   Delete "$INSTDIR\focusd_start.vbs"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "focusd"
   Delete "$SMSTARTUP\Focus Daemon.lnk"
