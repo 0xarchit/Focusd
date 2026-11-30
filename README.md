@@ -277,7 +277,7 @@ focusd is built for privacy by design:
 
 ## Building from Source
 
-**Requirements:** Go **1.26+**, Windows (the daemon only runs on Windows). NSIS is required to build the installer.
+**Requirements:** Go **1.26.11 or newer**, Windows (the daemon only runs on Windows). NSIS is required to build the installer.
 
 ```powershell
 git clone https://github.com/0xarchit/focusd.git
