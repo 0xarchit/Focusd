@@ -109,6 +109,25 @@ func TestInstallerShutdownAllowsAbsentProcessesWithoutEndpoint(t *testing.T) {
 	}
 }
 
+func TestInstallerShutdownWaitsForStartingDaemon(t *testing.T) {
+	control, commands, _, _ := fakeShutdown(t)
+	endpoint := control.endpoint
+	attempts := 0
+	control.endpoint = func() (coreapi.Endpoint, error) {
+		attempts++
+		if attempts == 1 {
+			return coreapi.Endpoint{}, os.ErrNotExist
+		}
+		return endpoint()
+	}
+	if err := control.prepare(`C:\Focusd`); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || !reflect.DeepEqual(*commands, []string{"shutdown-clients", "status", "stop"}) {
+		t.Fatalf("endpoint reads = %d, shutdown sequence = %v", attempts, *commands)
+	}
+}
+
 func TestInstallerShutdownRejectsUnknownStateAndChangedGeneration(t *testing.T) {
 	for _, scenario := range []string{"process enumeration", "unknown clients", "changed generation", "RPC failure"} {
 		t.Run(scenario, func(t *testing.T) {

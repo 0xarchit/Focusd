@@ -68,9 +68,9 @@ flowchart LR
 curl -L -o focusd_setup.exe "https://github.com/0xarchit/focusd/releases/latest/download/focusd_setup.exe" && focusd_setup.exe
 ```
 
-The NSIS installer (`installer.nsi`) installs both binaries to `%APPDATA%\focusd`, adds the install directory to your user `PATH`, registers `focusd_daemon.exe` under the `HKCU\...\Run` autostart key, registers an entry in **Add/Remove Programs**, and immediately launches the daemon.
+The NSIS installer (`installer.nsi`) installs both binaries to `%APPDATA%\focusd`, adds that directory to your user `PATH`, and registers Focusd in **Add/Remove Programs**. On a fresh install, starting at sign-in and launching the daemon immediately are separate options, both off by default. A silent fresh install leaves both off. Upgrades preserve your sign-in startup setting.
 
-Open a new terminal and type `focusd` to launch the TUI.
+Open a new terminal and type `focusd` to launch the TUI. Run `focusd start` to start tracking manually.
 
 ---
 
@@ -119,7 +119,7 @@ Export all history from Settings, or the selected date range with `e` in Stats. 
 ### Auto-update
 `focusd update` queries `api.github.com/repos/0xarchit/focusd/releases/latest`, downloads `focusd_setup.exe` for that tag, then invokes the installer silently (`/S`). The daemon is stopped before install and restarted afterwards; no elevation prompt appears — the installer is per-user.
 
-> **Verification.** The auto-updater fetches the release's published `checksums.txt` and refuses to update when it cannot get a usable SHA-256; the downloaded installer is verified against it before launching. The same file lets you check any download by hand. Releases are currently unsigned, so expect a SmartScreen "unknown publisher" prompt.
+> **Verification.** The auto-updater fetches the release's published `checksums.txt` and refuses to update when it cannot get a usable SHA-256. It verifies the downloaded installer before Windows launches it and keeps the file locked against changes until the installer exits. Future updates clear completed staging folders. You can use the same checksum file to verify a manual download. Releases are currently unsigned, so expect a SmartScreen "unknown publisher" prompt.
 
 ---
 
@@ -308,7 +308,7 @@ Replace `dev-build` with the release version. The `-X 'focusd/system.Version=...
 
 ## Uninstalling
 
-Use **Settings → Apps → Installed apps → Focusd → Uninstall**, which invokes the NSIS uninstaller. It stops the daemon, removes the binaries, deletes the autostart registry entry, and removes the install directory from your user `PATH`.
+Use **Settings → Apps → Installed apps → Focusd → Uninstall**, which invokes the NSIS uninstaller. It stops the daemon, removes the binaries and completed update downloads, deletes the autostart registry entry, and removes the install directory from your user `PATH`.
 
 To delete your usage history as well, remove `%APPDATA%\focusd\` manually after uninstalling.
 

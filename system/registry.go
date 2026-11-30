@@ -102,9 +102,9 @@ func EnableAutoStart() error {
 	}
 
 	daemonPath := getInstalledDaemonPath()
-	key, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
 	if err != nil {
-		return fmt.Errorf("failed to open registry run key: %w", err)
+		return fmt.Errorf("failed to open or create registry run key: %w", err)
 	}
 	defer key.Close()
 

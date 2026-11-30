@@ -12,7 +12,10 @@ import (
 	"focusd/system"
 )
 
-const installerShutdownTimeout = 10 * time.Second
+const (
+	installerStartupTimeout  = 6 * time.Second
+	installerShutdownTimeout = 10 * time.Second
+)
 
 type shutdownControl struct {
 	endpoint func() (coreapi.Endpoint, error)
@@ -23,14 +26,20 @@ type shutdownControl struct {
 }
 
 func runShutdownClients(args []string) {
-	if len(args) != 4 || args[2] != "--install-dir" {
-		fmt.Fprintln(os.Stderr, "Usage: focusd shutdown-clients --install-dir <absolute directory>")
+	uninstall := len(args) == 5 && args[4] == "--uninstall"
+	if (len(args) != 4 && !uninstall) || args[2] != "--install-dir" {
+		fmt.Fprintln(os.Stderr, "Usage: focusd shutdown-clients --install-dir <absolute directory> [--uninstall]")
 		os.Exit(1)
 	}
 	control := shutdownControl{coreapi.ReadEndpoint, coreapi.Call, system.CountInstancesInDirChecked, time.Now, time.Sleep}
 	if err := control.prepare(args[3]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	if uninstall && strings.EqualFold(filepath.Clean(args[3]), system.GetInstallDir()) {
+		if err := system.CleanInstalledUpdateCache(); err != nil {
+			fmt.Fprintf(os.Stderr, "could not clear completed update downloads: %v\n", err)
+		}
 	}
 }
 
@@ -41,20 +50,30 @@ func (control shutdownControl) prepare(directory string) error {
 		return fmt.Errorf("installation directory must be an absolute path")
 	}
 	directory = filepath.Clean(directory)
-	clients, err := control.count("focusd.exe", directory)
-	if err != nil {
-		return fmt.Errorf("verify Focusd terminals: %w", err)
-	}
-	daemons, err := control.count(system.DaemonProcessName, directory)
-	if err != nil {
-		return fmt.Errorf("verify Focusd daemon: %w", err)
-	}
-	if clients == 0 && daemons == 0 {
-		return nil
-	}
-	endpoint, err := control.endpoint()
-	if err != nil {
-		return fmt.Errorf("close Focusd terminals and stop the old daemon manually, then retry; authenticated shutdown unavailable: %w", err)
+	var endpoint coreapi.Endpoint
+	startupDeadline := control.now().Add(installerStartupTimeout)
+	for {
+		clients, err := control.count("focusd.exe", directory)
+		if err != nil {
+			return fmt.Errorf("verify Focusd terminals: %w", err)
+		}
+		daemons, err := control.count(system.DaemonProcessName, directory)
+		if err != nil {
+			return fmt.Errorf("verify Focusd daemon: %w", err)
+		}
+		if clients == 0 && daemons == 0 {
+			return nil
+		}
+		endpoint, err = control.endpoint()
+		if err == nil {
+			break
+		}
+		// A newly launched daemon can be visible before publishing its
+		// endpoint. A legacy or inaccessible daemon still requires a manual stop.
+		if daemons == 0 || !os.IsNotExist(err) || !control.now().Before(startupDeadline) {
+			return fmt.Errorf("close Focusd terminals and stop the old daemon manually, then retry; authenticated shutdown unavailable: %w", err)
+		}
+		control.wait(100 * time.Millisecond)
 	}
 	if !strings.EqualFold(filepath.Clean(filepath.Dir(endpoint.ExePath)), directory) {
 		return fmt.Errorf("the running profile daemon belongs to another directory; close Focusd in %s manually, then retry", directory)

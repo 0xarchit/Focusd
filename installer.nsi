@@ -10,7 +10,7 @@
 !endif
 
 !include "MUI2.nsh"
-!include "WinMessages.nsh"
+!include "nsDialogs.nsh"
 
 ; Everything focusd touches is per-user: the install dir under %APPDATA%, HKCU
 ; registry, and the user PATH. No elevation is needed or wanted.
@@ -21,7 +21,12 @@ Name "Focusd"
 OutFile "${OUTPUT_FILE}"
 InstallDir "$APPDATA\focusd"
 
-; Registry key for uninstall info
+Var IsUpgrade
+Var StartAtSignIn
+Var LaunchAfterInstall
+Var StartAtSignInCheckbox
+Var LaunchAfterInstallCheckbox
+
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Focusd"
 
 ; Interface Settings
@@ -31,6 +36,7 @@ InstallDir "$APPDATA\focusd"
 
 ; Pages
 !insertmacro MUI_PAGE_WELCOME
+Page custom StartupOptions StartupOptionsLeave
 ; No install-directory page: everything is pinned to $APPDATA\focusd. A custom
 ; directory produced duplicate binaries and a mismatched PATH entry (issue #18).
 !insertmacro MUI_PAGE_INSTFILES
@@ -43,16 +49,58 @@ InstallDir "$APPDATA\focusd"
 ; Languages
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+  StrCpy $IsUpgrade "0"
+  StrCpy $StartAtSignIn ${BST_UNCHECKED}
+  StrCpy $LaunchAfterInstall ${BST_UNCHECKED}
+
+  IfFileExists "$INSTDIR\focusd.exe" existing_install
+  IfFileExists "$INSTDIR\focusd_daemon.exe" existing_install
+  ReadRegStr $0 HKCU "${UNINST_KEY}" "UninstallString"
+  ClearErrors
+  StrCmp $0 "" done
+  existing_install:
+    StrCpy $IsUpgrade "1"
+    StrCpy $LaunchAfterInstall ${BST_CHECKED}
+  done:
+FunctionEnd
+
+Function StartupOptions
+  StrCmp $IsUpgrade "1" skip
+  !insertmacro MUI_HEADER_TEXT "Startup options" "Choose when Focusd begins tracking."
+  nsDialogs::Create 1018
+  Pop $0
+  StrCmp $0 "error" skip
+
+  ${NSD_CreateCheckbox} 0 0 100% 12u "Start Focusd when I &sign in"
+  Pop $StartAtSignInCheckbox
+  ${NSD_SetState} $StartAtSignInCheckbox $StartAtSignIn
+
+  ${NSD_CreateCheckbox} 0 20u 100% 12u "&Launch Focusd after setup finishes"
+  Pop $LaunchAfterInstallCheckbox
+  ${NSD_SetState} $LaunchAfterInstallCheckbox $LaunchAfterInstall
+
+  nsDialogs::Show
+  Return
+  skip:
+    Abort
+FunctionEnd
+
+Function StartupOptionsLeave
+  ${NSD_GetState} $StartAtSignInCheckbox $StartAtSignIn
+  ${NSD_GetState} $LaunchAfterInstallCheckbox $LaunchAfterInstall
+FunctionEnd
+
 ; Bundle the new control protocol even when replacing an older CLI. This helper
 ; is named differently so scoped focusd.exe exit checks cannot count themselves.
-!macro PrepareFocusdProcesses
+!macro PrepareFocusdProcesses options
   InitPluginsDir
   ClearErrors
   File /oname=$PLUGINSDIR\focusd-control.exe "${BINARY_DIR}\focusd.exe"
   IfErrors shutdown_failed
   DetailPrint "Waiting for Focusd terminals and daemon to exit gracefully..."
   ClearErrors
-  ExecWait '"$PLUGINSDIR\focusd-control.exe" shutdown-clients --install-dir "$INSTDIR"' $0
+  ExecWait '"$PLUGINSDIR\focusd-control.exe" shutdown-clients --install-dir "$INSTDIR" ${options}' $0
   IfErrors shutdown_failed
   StrCmp $0 "0" shutdown_ready
   shutdown_failed:
@@ -65,17 +113,21 @@ InstallDir "$APPDATA\focusd"
 !macroend
 
 Section "Install"
-  !insertmacro PrepareFocusdProcesses
+  !insertmacro PrepareFocusdProcesses ""
   SetOutPath "$INSTDIR"
 
   File "${BINARY_DIR}\focusd.exe"
   File "${BINARY_DIR}\focusd_daemon.exe"
 
-  ; Delete legacy Startup shortcut if it exists
-  Delete "$SMSTARTUP\Focus Daemon.lnk"
-
-  ; Add to user Autostart registry run key
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "focusd" '"$INSTDIR\focusd_daemon.exe"'
+  ; Upgrades leave the existing startup entry or legacy shortcut alone.
+  StrCmp $StartAtSignIn ${BST_CHECKED} 0 skip_autostart
+    ClearErrors
+    ExecWait '"$INSTDIR\focusd.exe" autostart enable' $0
+    IfErrors autostart_failed
+    StrCmp $0 "0" skip_autostart
+  autostart_failed:
+    DetailPrint "WARNING: could not enable sign-in startup. Run 'focusd autostart enable' to retry."
+  skip_autostart:
 
   ; Add to user PATH environment variable.
   ; PATH is owned solely by "focusd.exe path enable" so there is one
@@ -97,13 +149,17 @@ Section "Install"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Start the daemon immediately in a detached process context
-  DetailPrint "Starting Focusd daemon..."
-  ExecShell "open" "$INSTDIR\focusd_daemon.exe" "" SW_HIDE
+  StrCmp $LaunchAfterInstall ${BST_CHECKED} 0 skip_launch
+    DetailPrint "Starting Focusd daemon..."
+    ClearErrors
+    Exec '"$INSTDIR\focusd_daemon.exe"'
+    IfErrors 0 skip_launch
+      DetailPrint "WARNING: could not start the daemon. Run 'focusd start' to retry."
+  skip_launch:
 SectionEnd
 
 Section "Uninstall"
-  !insertmacro PrepareFocusdProcesses
+  !insertmacro PrepareFocusdProcesses "--uninstall"
 
   ; Remove from user PATH while the exe still exists. focusd.exe owns the
   ; logic; see the install section.

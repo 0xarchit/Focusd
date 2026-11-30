@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"focusd/coreapi"
-	"focusd/system"
 )
 
 type updateTransport func(*http.Request) (*http.Response, error)
@@ -104,22 +103,6 @@ func TestUpdateLaunchFailureRestartsVerifiedDaemon(t *testing.T) {
 	}
 	if want := []string{"launch", "restart", "close"}; !reflect.DeepEqual(events, want) {
 		t.Fatalf("events=%v, want=%v", events, want)
-	}
-}
-
-func TestUpdateUncertainStartupDoesNotRestartAgainstRunningInstaller(t *testing.T) {
-	stubUpdateDownload(t)
-	originalStage, originalPrepare := stageInstaller, prepareForUpdate
-	t.Cleanup(func() { stageInstaller, prepareForUpdate = originalStage, originalPrepare })
-	var events []string
-	stageInstaller = func(io.Reader, string, int64) (updateStage, error) {
-		return &fakeUpdateStage{events: &events, launchErr: system.ErrInstallerStartupUncertain}, nil
-	}
-	prepareForUpdate = func() (func() error, error) {
-		return func() error { t.Fatal("uncertain active installer must not restart daemon"); return nil }, nil
-	}
-	if err := performUpdate("3.0.0"); !errors.Is(err, system.ErrInstallerStartupUncertain) {
-		t.Fatalf("error=%v", err)
 	}
 }
 

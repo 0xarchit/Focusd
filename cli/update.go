@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -325,7 +324,7 @@ func performUpdate(version string) error {
 	}
 	ui.PrintStatus("Installing...", "", false)
 	if err := stage.Launch(); err != nil {
-		if restart != nil && !errors.Is(err, system.ErrInstallerStartupUncertain) {
+		if restart != nil {
 			if restartErr := restart(); restartErr != nil {
 				return fmt.Errorf("installer launch failed: %v; daemon restart failed: %w", err, restartErr)
 			}

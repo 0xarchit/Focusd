@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,17 +21,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var ErrInstallerStartupUncertain = errors.New("installer launcher owns the staged image but startup confirmation is unavailable")
-
-// StagedInstaller keeps the verified bytes locked until an independent launcher
-// has acquired the same read-only sharing lock. The launcher owns cleanup after
-// the installer exits, including when the installer closes the invoking CLI.
+// StagedInstaller holds the verified image open until Windows hands the same
+// read-only sharing lock to the installer process.
 type StagedInstaller struct {
-	Path        string
-	directory   string
-	expectedSHA string
-	file        *os.File
-	launched    bool
+	path      string
+	directory string
+	file      *os.File
+	launched  bool
 }
 
 // StageVerifiedInstaller bounds the download and publishes only verified bytes
@@ -63,8 +58,9 @@ func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64
 	if err := createPrivateUpdateDirectory(directory); err != nil {
 		return nil, err
 	}
-	stage := &StagedInstaller{Path: filepath.Join(directory, "focusd_setup.exe"), directory: directory, expectedSHA: strings.ToLower(expectedSHA)}
-	if err := WritePrivateFileAtomic(stage.Path, func(writer io.Writer) error {
+	expectedSHA = strings.ToLower(expectedSHA)
+	stage := &StagedInstaller{path: filepath.Join(directory, "focusd_setup.exe"), directory: directory}
+	if err := WritePrivateFileAtomic(stage.path, func(writer io.Writer) error {
 		hash := sha256.New()
 		written, err := io.Copy(io.MultiWriter(writer, hash), io.LimitReader(reader, maxBytes+1))
 		if err != nil {
@@ -74,7 +70,7 @@ func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64
 			return fmt.Errorf("installer exceeds %d byte limit", maxBytes)
 		}
 		actual := hex.EncodeToString(hash.Sum(nil))
-		if actual != stage.expectedSHA {
+		if actual != expectedSHA {
 			return fmt.Errorf("installer checksum mismatch")
 		}
 		return nil
@@ -82,7 +78,7 @@ func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64
 		stage.Close()
 		return nil, err
 	}
-	file, err := lockVerifiedInstaller(stage.Path, stage.expectedSHA)
+	file, err := lockVerifiedInstaller(stage.path, expectedSHA)
 	if err != nil {
 		stage.Close()
 		return nil, err
@@ -92,9 +88,33 @@ func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64
 }
 
 // CleanupUpdateStages removes only recognized files from prior operation
-// directories. An image with a live verification/launcher lock is left alone;
+// directories. An image locked by verification or a running installer is left alone;
 // reparse points, unknown contents and other directories are never followed.
 func CleanupUpdateStages(updates string) error {
+	return cleanupUpdateStages(updates, time.Hour)
+}
+
+// CleanInstalledUpdateCache removes completed stages during uninstall. A
+// locked image or an unrecognized directory is left for the user.
+func CleanInstalledUpdateCache() error {
+	root := GetInstallDir()
+	if root == "" {
+		return fmt.Errorf("APPDATA environment variable not set")
+	}
+	updates := filepath.Join(root, "updates")
+	if err := validatePrivateFilePath(filepath.Join(updates, "focusd_setup.exe")); err != nil {
+		return err
+	}
+	if err := cleanupUpdateStages(updates, 0); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(updates); err != nil && !os.IsNotExist(err) && !errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
+		return err
+	}
+	return nil
+}
+
+func cleanupUpdateStages(updates string, minAge time.Duration) error {
 	if err := rejectReparsePath(updates); err != nil {
 		return err
 	}
@@ -112,7 +132,7 @@ func CleanupUpdateStages(updates string) error {
 		}
 		directory := filepath.Join(updates, name)
 		info, infoErr := entry.Info()
-		if infoErr != nil || time.Since(info.ModTime()) < time.Hour {
+		if infoErr != nil || (minAge > 0 && time.Since(info.ModTime()) < minAge) {
 			continue
 		}
 		if err := rejectReparsePath(directory); err != nil {
@@ -198,144 +218,54 @@ func lockVerifiedInstaller(path, expectedSHA string) (*os.File, error) {
 	return file, nil
 }
 
-// Close removes an aborted operation. After Launch succeeds the independent
-// launcher owns the staged files, so closing the CLI does not remove a running
-// installer's image.
+// Close removes an aborted operation. Successfully launched images are
+// collected by CleanupUpdateStages after the installer releases its handle.
 func (stage *StagedInstaller) Close() error {
+	var closeErr error
 	if stage.file != nil {
-		stage.file.Close()
+		closeErr = stage.file.Close()
 		stage.file = nil
 	}
 	if stage.launched {
-		return nil
+		return closeErr
 	}
-	var result error
-	for _, name := range []string{"focusd_setup.exe", "launch.ps1", "ready.json", "failed.txt", "acknowledged", "locked"} {
-		if err := os.Remove(filepath.Join(stage.directory, name)); err != nil && !os.IsNotExist(err) {
-			result = err
-		}
+	if err := os.Remove(stage.path); err != nil && !os.IsNotExist(err) {
+		return errors.Join(closeErr, err)
 	}
 	if err := os.Remove(stage.directory); err != nil && !os.IsNotExist(err) {
-		result = err
+		return errors.Join(closeErr, err)
 	}
-	return result
+	return closeErr
 }
 
-// Launch returns only once a separate helper has reverified and started the
-// installer under a read-only sharing lock. No elevation or shell verb is used.
+// Launch starts the verified installer without a shell or elevation. Windows
+// transfers the open file to the child, so the lock survives the CLI's exit.
 func (stage *StagedInstaller) Launch() error {
 	if stage.file == nil || stage.launched {
 		return fmt.Errorf("installer stage is not ready")
 	}
-	scriptPath := filepath.Join(stage.directory, "launch.ps1")
-	if err := WritePrivateFileAtomic(scriptPath, func(writer io.Writer) error {
-		_, err := io.WriteString(writer, verifiedInstallerScript)
-		return err
-	}); err != nil {
-		return err
+	command := exec.Command(stage.path, "/S")
+	command.Dir = stage.directory
+	if err := startWithInstallerLock(command, stage.file); err != nil {
+		return fmt.Errorf("start verified installer: %w", err)
 	}
-	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	if !filepath.IsAbs(powershell) {
-		return fmt.Errorf("Windows PowerShell path unavailable")
-	}
-	command := exec.Command(powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
-	command.Env = append(os.Environ(), "FOCUSD_UPDATE_DIR="+stage.directory, "FOCUSD_UPDATE_SHA256="+stage.expectedSHA)
-	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP}
-	if err := command.Start(); err != nil {
-		return fmt.Errorf("start installer launcher: %w", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	deadline := time.NewTimer(15 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-deadline.C:
-			if _, err := os.Stat(filepath.Join(stage.directory, "locked")); err == nil {
-				stage.launched = true
-				stage.file.Close()
-				stage.file = nil
-				return ErrInstallerStartupUncertain
-			}
-			_ = command.Process.Kill()
-			<-done
-			return fmt.Errorf("installer did not confirm startup")
-		case err := <-done:
-			if stage.started() {
-				stage.launched = true
-				stage.file.Close()
-				stage.file = nil
-				return nil
-			}
-			if failure, readErr := os.ReadFile(filepath.Join(stage.directory, "failed.txt")); readErr == nil {
-				return fmt.Errorf("installer launcher: %s", strings.TrimSpace(string(failure)))
-			}
-			return fmt.Errorf("installer launcher exited before startup: %v", err)
-		case <-tick.C:
-			if stage.started() {
-				stage.launched = true
-				stage.file.Close()
-				stage.file = nil
-				return nil
-			}
-		}
-	}
+	stage.launched = true
+	_ = stage.Close()
+	_ = command.Process.Release()
+	return nil
 }
 
-func (stage *StagedInstaller) started() bool {
-	data, err := os.ReadFile(filepath.Join(stage.directory, "ready.json"))
-	if err != nil || len(data) > 1024 {
-		return false
+func startWithInstallerLock(command *exec.Cmd, file *os.File) error {
+	current := windows.CurrentProcess()
+	var inherited windows.Handle
+	err := windows.DuplicateHandle(current, windows.Handle(file.Fd()), current, &inherited, 0, true, windows.DUPLICATE_SAME_ACCESS)
+	if err != nil {
+		return fmt.Errorf("duplicate installer lock: %w", err)
 	}
-	var ready struct {
-		PID int `json:"pid"`
+	defer windows.CloseHandle(inherited)
+	command.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags:              windows.CREATE_NEW_PROCESS_GROUP,
+		AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(inherited)},
 	}
-	if json.Unmarshal(data, &ready) != nil || ready.PID < 1 {
-		return false
-	}
-	_ = os.WriteFile(filepath.Join(stage.directory, "acknowledged"), []byte("started"), 0600)
-	return true
+	return command.Start()
 }
-
-const verifiedInstallerScript = `
-$ErrorActionPreference = 'Stop'
-$directory = $env:FOCUSD_UPDATE_DIR
-$image = Join-Path $directory 'focusd_setup.exe'
-$ready = Join-Path $directory 'ready.json'
-$stream = $null
-$installer = $null
-try {
-    $stream = [IO.File]::Open($image, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    $hash = [Security.Cryptography.SHA256]::Create()
-    try { $actual = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
-    finally { $hash.Dispose() }
-    if ($actual -ne $env:FOCUSD_UPDATE_SHA256) { throw 'Installer changed before launch' }
-    'locked' | Set-Content -LiteralPath (Join-Path $directory 'locked') -Encoding ASCII
-    $installer = Start-Process -FilePath $image -ArgumentList '/S' -PassThru -WindowStyle Hidden
-    @{pid=$installer.Id} | ConvertTo-Json -Compress | Set-Content -LiteralPath $ready -Encoding ASCII
-    $installer.WaitForExit()
-} catch {
-    $_.Exception.Message | Set-Content -LiteralPath (Join-Path $directory 'failed.txt') -Encoding UTF8
-    if ($installer) { $installer.WaitForExit() }
-    exit 1
-} finally {
-    if ($stream) { $stream.Dispose() }
-    for ($attempt = 0; $attempt -lt 100; $attempt++) {
-        try { Remove-Item -LiteralPath $image -Force -ErrorAction Stop; break }
-        catch { if (-not (Test-Path -LiteralPath $image)) { break }; Start-Sleep -Milliseconds 100 }
-    }
-    if ($installer) {
-        $acknowledged = Join-Path $directory 'acknowledged'
-        $wait = [Diagnostics.Stopwatch]::StartNew()
-        while (-not (Test-Path -LiteralPath $acknowledged) -and $wait.Elapsed.TotalSeconds -lt 15) { Start-Sleep -Milliseconds 100 }
-        Remove-Item -LiteralPath $acknowledged -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath (Join-Path $directory 'locked') -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath (Join-Path $directory 'failed.txt') -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath (Join-Path $directory 'launch.ps1') -Force -ErrorAction SilentlyContinue
-        try { [IO.Directory]::Delete($directory, $false) } catch { }
-    }
-}
-`
