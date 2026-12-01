@@ -22,11 +22,8 @@ try {
         $payload = Join-Path $inputs $version
         & .\scripts\build-windows.ps1 -Version $version -OutputDirectory $payload -Installer
         $setup = Join-Path $inputs "focusd-setup-$version.exe"
-        $zip = Join-Path $inputs "focusd-setup-$version.zip"
-        $installer = Join-Path $payload 'focusd_setup.exe'
-        Compress-Archive -LiteralPath $installer -DestinationPath $zip
-        Move-Item -LiteralPath $installer -Destination $setup
-        (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash | Set-Content -LiteralPath "$zip.sha256"
+        Move-Item -LiteralPath (Join-Path $payload 'focusd_setup.exe') -Destination $setup
+        (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash | Set-Content -LiteralPath "$setup.sha256"
     }
 } finally {
     Pop-Location

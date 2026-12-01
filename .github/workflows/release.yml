@@ -60,10 +60,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Build Windows Archives
+      - name: Build Portable Archive
         shell: powershell
         run: |
-          Compress-Archive -LiteralPath focusd_setup.exe -DestinationPath focusd_setup.zip
           $zip = "focusd-v${{ env.VERSION }}-windows-amd64.zip"
           Compress-Archive -LiteralPath focusd.exe, focusd_daemon.exe -DestinationPath $zip
 
@@ -72,7 +71,7 @@ jobs:
         shell: powershell
         run: |
           $lines = @()
-          foreach ($f in @("focusd_setup.zip", "focusd-v${{ env.VERSION }}-windows-amd64.zip")) {
+          foreach ($f in @("focusd_setup.exe", "focusd-v${{ env.VERSION }}-windows-amd64.zip")) {
             $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
             $lines += "$hash  $f"
           }
@@ -82,7 +81,7 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
-            focusd_setup.zip
+            focusd_setup.exe
             focusd-v${{ env.VERSION }}-windows-amd64.zip
             checksums.txt
 
@@ -98,7 +97,7 @@ jobs:
           name: focusd v${{ env.VERSION }}
           body_path: release_notes.md
           files: |
-            focusd_setup.zip
+            focusd_setup.exe
             focusd-v${{ env.VERSION }}-windows-amd64.zip
             checksums.txt
           # The workflow-level contents: write permission covers the built-in

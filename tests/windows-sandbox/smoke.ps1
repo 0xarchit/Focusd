@@ -3,7 +3,6 @@ $log = 'C:\FocusdResults\smoke.log'
 $inputDirectory = 'C:\FocusdInput'
 $version1 = Join-Path $inputDirectory 'focusd-setup-1.0.0.exe'
 $version2 = Join-Path $inputDirectory 'focusd-setup-1.0.1.exe'
-$updateZip = Join-Path $inputDirectory 'focusd-setup-1.0.1.zip'
 $launcher = Join-Path $inputDirectory 'launch-update.exe'
 $install = Join-Path $env:APPDATA 'focusd'
 $cli = Join-Path $install 'focusd.exe'
@@ -251,14 +250,14 @@ try {
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $install 'config.json') -Encoding Ascii
 
     $badDigest = '0' * 64
-    $badUpdate = Start-Process -FilePath $launcher -ArgumentList "`"$updateZip`" $badDigest" -PassThru -Wait -WindowStyle Hidden
-    Assert-Result ($badUpdate.ExitCode -eq 1) 'native updater rejects an invalid ZIP checksum'
+    $badUpdate = Start-Process -FilePath $launcher -ArgumentList "`"$version2`" $badDigest" -PassThru -Wait -WindowStyle Hidden
+    Assert-Result ($badUpdate.ExitCode -eq 1) 'native updater rejects an invalid installer checksum'
     Assert-Result ((Get-InstalledVersion) -eq '1.0.0') 'invalid update leaves the installed release intact'
 
-    $digest = (Get-Content -LiteralPath "$updateZip.sha256" -Raw).Trim()
-    $update = Start-Process -FilePath $launcher -ArgumentList "`"$updateZip`" $digest" -PassThru -WindowStyle Hidden
+    $digest = (Get-Content -LiteralPath "$version2.sha256" -Raw).Trim()
+    $update = Start-Process -FilePath $launcher -ArgumentList "`"$version2`" $digest" -PassThru -WindowStyle Hidden
     if (-not $update.WaitForExit(15000)) { throw 'Native test launcher blocked waiting for the installer.' }
-    Assert-Result ($update.ExitCode -eq 0) 'native updater starts the installer from the verified ZIP'
+    Assert-Result ($update.ExitCode -eq 0) 'native updater starts the verified EXE installer'
     Wait-ForResult { (Get-InstalledVersion) -eq '1.0.1' -and (Test-DaemonRunning) } 'upgrade installs the next release and starts the daemon after the launcher exits'
     Wait-ForResult { Test-Path -LiteralPath (Join-Path $install 'ipc.endpoint.json') } 'upgraded daemon is ready before the next installer run'
     Assert-Payload '1.0.1'

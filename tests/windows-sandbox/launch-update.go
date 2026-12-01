@@ -16,7 +16,7 @@ func launchUpdate(path, checksum string) error {
 	}
 	defer installer.Close()
 
-	stage, err := system.StageVerifiedInstallerZIP(installer, checksum, 128<<20)
+	stage, err := system.StageVerifiedInstaller(installer, checksum, 128<<20)
 	if err != nil {
 		return err
 	}
@@ -26,7 +26,7 @@ func launchUpdate(path, checksum string) error {
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "Usage: launch-update <installer.zip> <sha256>")
+		fmt.Fprintln(os.Stderr, "Usage: launch-update <installer.exe> <sha256>")
 		os.Exit(2)
 	}
 	if err := launchUpdate(os.Args[1], os.Args[2]); err != nil {

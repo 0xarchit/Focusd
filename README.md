@@ -63,7 +63,7 @@ flowchart LR
     daemon --> config
 ```
 
-Download the Windows installer from the [latest release](https://github.com/0xarchit/focusd/releases/latest). For ZIP releases, extract `focusd_setup.zip`, then run `focusd_setup.exe` from the extracted folder.
+Download `focusd_setup.exe` from the [latest release](https://github.com/0xarchit/focusd/releases/latest) and run it.
 
 The NSIS installer (`installer.nsi`) installs both binaries to `%APPDATA%\focusd`, adds that directory to your user `PATH`, and registers Focusd in **Add/Remove Programs**. On a fresh install, starting at sign-in and launching the daemon immediately are separate options, both off by default. A silent fresh install leaves both off. Upgrades preserve your sign-in startup setting.
 
@@ -114,11 +114,9 @@ Whitelisted executables are skipped entirely by the tracker (never recorded).
 Export all history from Settings, or the selected date range with `e` in Stats. CSV and JSON files are saved to `%USERPROFILE%\Downloads`. Exports use a private Windows ACL and atomic replacement; CSV text is escaped to prevent spreadsheet formulas. You can also open the SQLite database directly at `%APPDATA%\focusd\focusd.db`.
 
 ### Auto-update
-`focusd update` checks the latest GitHub release, verifies `focusd_setup.zip`, then extracts and runs the installer silently. The daemon stops before install and restarts afterwards. The installer runs with per-user permissions.
+`focusd update` checks the latest GitHub release, verifies the downloaded installer, and runs it silently. The daemon stops before install and restarts afterwards. The installer runs with per-user permissions. Users on v3.1.0 can upgrade directly to v3.1.2 with `focusd update`.
 
-If you're upgrading from v3.1.0 or earlier to a ZIP-only release, install it manually once to get the ZIP-aware updater.
-
-> **Verification.** The auto-updater verifies the ZIP against `checksums.txt` and keeps the extracted installer locked until it exits. You can use the same SHA-256 checksums for manual downloads. Releases with GitHub build provenance also support `gh attestation verify .\focusd_setup.zip -R 0xarchit/Focusd`. Pass the portable ZIP filename to verify that download. Windows releases are unsigned, so SmartScreen may show an unknown publisher prompt.
+> **Verification.** The auto-updater verifies the installer against `checksums.txt` and keeps it locked until it exits. You can use the same SHA-256 checksums for manual downloads. Releases with GitHub build provenance also support `gh attestation verify .\focusd_setup.exe -R 0xarchit/Focusd`. Pass the portable ZIP filename to verify that download. Windows releases are unsigned, so SmartScreen may show an unknown publisher prompt.
 
 ---
 
@@ -294,7 +292,7 @@ Run the script without `-Installer` to build the two executables only. Pass `-Ve
 
 | Workflow | Trigger | Output |
 |----------|---------|--------|
-| `.github/workflows/release.yml` | Push of a `vX.Y.Z` tag | Publishes the installer ZIP, portable ZIP, SHA-256 checksums, GitHub build provenance, and release notes. |
+| `.github/workflows/release.yml` | Push of a `vX.Y.Z` tag | Publishes the installer EXE, portable ZIP, SHA-256 checksums, GitHub build provenance, and release notes. |
 | `.github/workflows/test_build.yml` | Push to `test` branch | Builds an unsigned dev installer, uploads as a 5-day artifact. |
 | `.github/workflows/deploy-site.yml` | Push to `main`/`master` touching `website/**` | Deploys the static site under `website/` to GitHub Pages (`focusd.0xarchit.is-a.dev`). |
 
