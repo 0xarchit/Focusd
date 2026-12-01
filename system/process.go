@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -30,6 +32,7 @@ type processentry32w struct {
 }
 
 var (
+	errProcessExited        = errors.New("process has exited")
 	procCreateToolhelp32    = kernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstW     = kernel32.NewProc("Process32FirstW")
 	procProcess32NextW      = kernel32.NewProc("Process32NextW")
@@ -49,8 +52,7 @@ const (
 	processQueryLimitedInformation = 0x1000
 )
 
-// getProcessPath returns the full image path for a pid, or an empty string for
-// elevated and protected processes that cannot be opened.
+// getProcessPath resolves the image path or reports why it could not be read.
 func getProcessPath(pid uint32) (string, error) {
 	handle, _, err := procOpenProcess.Call(
 		processQueryLimitedInformation,
@@ -58,11 +60,23 @@ func getProcessPath(pid uint32) (string, error) {
 		uintptr(pid),
 	)
 	if handle == 0 {
+		// A snapshot can contain a process that exited before OpenProcess.
+		if pid != 0 && errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return "", errProcessExited
+		}
 		return "", err
 	}
 	defer procCloseHandle.Call(handle)
 
-	return queryProcessPath(handle)
+	path, err := queryProcessPath(handle)
+	if err != nil {
+		// Test the same process handle so PID reuse cannot hide a live process.
+		var exitCode uint32
+		if windows.GetExitCodeProcess(windows.Handle(handle), &exitCode) == nil && exitCode != uint32(windows.STATUS_PENDING) {
+			return "", errProcessExited
+		}
+	}
+	return path, err
 }
 
 // queryProcessPath resolves the image path of an already-open process handle.
@@ -294,6 +308,9 @@ func CountInstancesInDirChecked(name, dir string) (int, error) {
 			return true
 		}
 		exePath, err := lookupProcessPath(pe.ProcessID)
+		if errors.Is(err, errProcessExited) {
+			return true
+		}
 		if err != nil || exePath == "" {
 			if err == nil {
 				err = fmt.Errorf("empty executable path")

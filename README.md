@@ -114,7 +114,9 @@ Whitelisted executables are skipped entirely by the tracker (never recorded).
 Export all history from Settings, or the selected date range with `e` in Stats. CSV and JSON files are saved to `%USERPROFILE%\Downloads`. Exports use a private Windows ACL and atomic replacement; CSV text is escaped to prevent spreadsheet formulas. You can also open the SQLite database directly at `%APPDATA%\focusd\focusd.db`.
 
 ### Auto-update
-`focusd update` checks the latest GitHub release, verifies the downloaded installer, and runs it silently. The daemon stops before install and restarts afterwards. The installer runs with per-user permissions. Users on v3.1.0 can upgrade directly to v3.1.2 with `focusd update`.
+`focusd update` checks the latest GitHub release, verifies the downloaded installer, and runs it silently. The daemon stops before install and restarts afterwards. The installer runs with per-user permissions.
+
+If an older updater reports `verify daemon shutdown`, close any open Focusd terminal windows, run `focusd stop`, wait for the daemon to exit, then retry `focusd update`.
 
 > **Verification.** The auto-updater verifies the installer against `checksums.txt` and keeps it locked until it exits. You can use the same SHA-256 checksums for manual downloads. Releases with GitHub build provenance also support `gh attestation verify .\focusd_setup.exe -R 0xarchit/Focusd`. Pass the portable ZIP filename to verify that download. Windows releases are unsigned, so SmartScreen may show an unknown publisher prompt.
 

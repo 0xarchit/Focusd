@@ -65,6 +65,14 @@ func TestCheckedProcessCountDistinguishesSuccessfulEmptySnapshot(t *testing.T) {
 	}
 }
 
+func TestCheckedProcessCountAcceptsExitedSnapshotEntry(t *testing.T) {
+	stubProcesses(t, []processentry32w{fakeProcess("focusd_daemon.exe", 123)}, nil, nil)
+	lookupProcessPath = func(uint32) (string, error) { return "", errProcessExited }
+	if count, err := CountInstancesInDirChecked("focusd_daemon.exe", `C:\focusd`); count != 0 || err != nil {
+		t.Fatalf("count=%d err=%v; want exited process ignored", count, err)
+	}
+}
+
 func TestScopedKillReportsEnumerationFailureWithoutOpeningProcess(t *testing.T) {
 	want := errors.New("snapshot unavailable")
 	stubProcesses(t, nil, want, nil)
