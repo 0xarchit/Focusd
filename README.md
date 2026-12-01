@@ -24,46 +24,13 @@
 
 Focusd is a native Windows **screen time tracker** and **digital wellbeing** tool written in Go. A lightweight background daemon (`focusd_daemon.exe`) polls the foreground window via Win32 syscalls and records per-app and per-browser-tab usage into a local SQLite database. A separate CLI/TUI binary (`focusd.exe`) renders dashboards, manages limits, and controls the daemon over a local TCP IPC channel.
 
-It functions as an **app usage monitor**, **browser time tracker**, **Pomodoro focus timer**, and **productivity dashboard** — a ~9 MB installer with a ~12 MB CLI binary and a ~8 MB daemon, no runtime dependencies. If you're looking for a **local, no-account alternative to RescueTime, StayFree, or Toggl Track**, focusd is built for that.
-
-Nothing leaves your machine. The only network traffic is the optional update check against the GitHub Releases API.
-
-| App | Distribution | Sync model | Account required |
-|-----|-------------|-----------|-----------------|
-| StayFree (Windows) | Microsoft Store (UWP) + Electron desktop | Cross-device sync | Yes |
-| Toggl Track | Native C++/.NET desktop client ([source](https://github.com/toggl/toggldesktop)) | Cloud sync (Toggl account) | Yes |
-| RescueTime | Native Windows client + web dashboard | Cloud sync (RescueTime account) | Yes |
-| **Focusd** | **Standalone binary (~9 MB installer)** | **None — local SQLite only** | **No** |
-
-Competitor distribution details come from each vendor's own product pages and repos. RAM figures were dropped from this table because they cannot be reproducibly sourced — measure on your own machine if you need them.
-
----
-
-## Why focusd?
-
-| Problem | How focusd solves it |
-|---------|---------------------|
-| Screen time trackers that send your data to the cloud | All data stays in a local SQLite database — no accounts, no telemetry |
-| Trackers that ship a bundled browser or heavy runtime | Two small native Go binaries (~12 MB CLI, ~8 MB daemon); ~9 MB installer |
-| No visibility into browser tab usage | Tracks time per tab via window title, grouped under 74 hard-coded categories |
-| No way to limit distracting apps | Set daily per-app time limits with notifications |
-| Hard to stay focused | Built-in Pomodoro timer with break reminders |
+Focusd includes a Pomodoro timer, break reminders, and daily per-app time limits. Usage data stays on your machine. Focusd contacts GitHub when you request an update.
 
 ---
 
 ## Quick Start
 
-**PowerShell** (recommended):
-```mermaid
-flowchart LR
-    client[CLI / TUI] <-->|Authenticated per-profile loopback| daemon[Daemon controller]
-    daemon --> db[(Local SQLite history, clock and timer)]
-    client -->|Read bounded history| db
-    client --> config[Local preferences]
-    daemon --> config
-```
-
-Download `focusd_setup.exe` from the [latest release](https://github.com/0xarchit/focusd/releases/latest) and run it.
+Download `focusd_setup.exe` for Windows x64 and run it. The v3.1.3 installer is about 30 MB, and the portable ZIP is about 19 MB. To use the portable build, extract both executables to the same folder and run `focusd.exe`. [Latest release](https://github.com/0xarchit/focusd/releases/latest)
 
 The NSIS installer (`installer.nsi`) installs both binaries to `%APPDATA%\focusd`, adds that directory to your user `PATH`, and registers Focusd in **Add/Remove Programs**. On a fresh install, starting at sign-in and launching the daemon immediately are separate options, both off by default. A silent fresh install leaves both off. Upgrades preserve your sign-in startup setting.
 
@@ -265,7 +232,7 @@ Privacy mode is available in Settings and `focusd privacy`. `titles` keeps windo
 
 focusd is built for privacy by design:
 
-- **No telemetry.** The only network call is `GET https://api.github.com/repos/0xarchit/focusd/releases/latest` when you run `focusd update` (and the subsequent download from `github.com` if you confirm). Grep for `http.` if you don't believe it.
+- **No telemetry.** `focusd update` checks GitHub for the latest release. If you confirm an update, it downloads the release checksum manifest and installer.
 - **Local-only storage.** All data lives in `%APPDATA%\focusd\focusd.db`. The SQLite file is standard; query it with any SQL tool.
 - **Titles, not URLs.** Browser tracking records the window title only. There is no browser extension, no HTTP interception, no DNS sniffing.
 - **Whitelist & pause** give you full control. Whitelisted executables are never recorded.
@@ -276,7 +243,7 @@ focusd is built for privacy by design:
 
 ## Building from Source
 
-**Requirements.** Windows and Go **1.26.11 or newer**, with Go's automatic toolchain selection enabled to pick up the release toolchain from `go.mod`. Install NSIS and add `makensis` to `PATH` to build the installer.
+**Requirements.** Windows and Go **1.26.11 or newer**. The release workflow uses **Go 1.27.4**, specified by the `toolchain` directive in `go.mod`. Install NSIS and add `makensis` to `PATH` to build the installer.
 
 Run `.\tests\windows-sandbox\run.ps1` from PowerShell on a host with Windows Sandbox enabled. It builds the current checkout, then checks startup choices, verified silent upgrades, notifications, and registry cleanup in a disposable guest.
 
@@ -295,8 +262,8 @@ Run the script without `-Installer` to build the two executables only. Pass `-Ve
 | Workflow | Trigger | Output |
 |----------|---------|--------|
 | `.github/workflows/release.yml` | Push of a `vX.Y.Z` tag | Publishes the installer EXE, portable ZIP, SHA-256 checksums, GitHub build provenance, and release notes. |
-| `.github/workflows/test_build.yml` | Push to `test` branch | Builds an unsigned dev installer, uploads as a 5-day artifact. |
-| `.github/workflows/deploy-site.yml` | Push to `main`/`master` touching `website/**` | Deploys the static site under `website/` to GitHub Pages (`focusd.0xarchit.is-a.dev`). |
+| `.github/workflows/test_build.yml` | Push to `test` or manual dispatch | Builds an unsigned test installer and uploads it as a 5-day artifact. |
+| `.github/workflows/deploy-site.yml` | Push to `main`/`master` changing `website/**` or the workflow, or manual dispatch | Deploys the static site to GitHub Pages (`focusd.0xarchit.is-a.dev`). |
 
 ---
 
