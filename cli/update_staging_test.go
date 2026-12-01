@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"reflect"
 	"strings"
 	"testing"
@@ -83,6 +84,48 @@ func TestUpdateVerificationFailureDoesNotStopOrLaunch(t *testing.T) {
 	}
 	if err := performUpdate("3.0.0"); !errors.Is(err, failure) {
 		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestUpdatePrefersVerifiableInstallerZIP(t *testing.T) {
+	stubUpdateDownload(t)
+	originalStage, originalZIP, originalPrepare := stageInstaller, stageInstallerZIP, prepareForUpdate
+	t.Cleanup(func() {
+		stageInstaller, stageInstallerZIP, prepareForUpdate = originalStage, originalZIP, originalPrepare
+	})
+	checksum := strings.Repeat("b", 64)
+	metaClient.Transport = updateTransport(func(*http.Request) (*http.Response, error) {
+		body := strings.Repeat("a", 64) + "  " + installerAssetName + "\n" + checksum + "  " + installerZIPAssetName + "\n"
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	downloadClient.Transport = updateTransport(func(request *http.Request) (*http.Response, error) {
+		if path.Base(request.URL.Path) != installerZIPAssetName {
+			t.Fatalf("unexpected installer URL %s", request.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("archive"))}, nil
+	})
+	stageInstaller = func(io.Reader, string, int64) (updateStage, error) {
+		t.Fatal("standalone installer selected in place of ZIP")
+		return nil, nil
+	}
+	var events []string
+	stageInstallerZIP = func(reader io.Reader, expected string, limit int64) (updateStage, error) {
+		data, err := io.ReadAll(reader)
+		if err != nil || string(data) != "archive" || expected != checksum || limit != maxInstallerBytes {
+			t.Fatalf("wrong archive verification inputs: %q, %q, %d, %v", data, expected, limit, err)
+		}
+		events = append(events, "verify ZIP")
+		return &fakeUpdateStage{events: &events}, nil
+	}
+	prepareForUpdate = func() (func() error, error) {
+		events = append(events, "prepare")
+		return nil, nil
+	}
+	if err := performUpdate("3.1.1"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"verify ZIP", "prepare", "launch", "close"}; !reflect.DeepEqual(events, want) {
+		t.Fatalf("events=%v, want=%v", events, want)
 	}
 }
 

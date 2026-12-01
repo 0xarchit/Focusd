@@ -3,6 +3,8 @@
 package system
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,15 +32,65 @@ type StagedInstaller struct {
 	launched  bool
 }
 
+const installerFilename = "focusd_setup.exe"
+
 // StageVerifiedInstaller bounds the download and publishes only verified bytes
 // beneath a private, uniquely named directory in this user's Focusd profile.
 func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64) (*StagedInstaller, error) {
+	if err := validateInstallerVerification(expectedSHA, maxBytes); err != nil {
+		return nil, err
+	}
+	return stageInstallerImage(reader, strings.ToLower(expectedSHA), maxBytes)
+}
+
+// StageVerifiedInstallerZIP verifies the downloaded archive, then stages its
+// single installer in the same private, locked location as a standalone image.
+func StageVerifiedInstallerZIP(reader io.Reader, expectedSHA string, maxBytes int64) (*StagedInstaller, error) {
+	if err := validateInstallerVerification(expectedSHA, maxBytes); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read installer ZIP: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("installer ZIP exceeds %d byte limit", maxBytes)
+	}
+	hash := sha256.Sum256(data)
+	if !strings.EqualFold(hex.EncodeToString(hash[:]), expectedSHA) {
+		return nil, fmt.Errorf("installer ZIP checksum mismatch")
+	}
+	archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, fmt.Errorf("open installer ZIP: %w", err)
+	}
+	if len(archive.File) != 1 || archive.File[0].Name != installerFilename || !archive.File[0].Mode().IsRegular() {
+		return nil, fmt.Errorf("installer ZIP must contain only a regular %s file", installerFilename)
+	}
+	entry := archive.File[0]
+	if entry.UncompressedSize64 == 0 || entry.UncompressedSize64 > uint64(maxBytes) {
+		return nil, fmt.Errorf("installer ZIP entry must contain 1 to %d bytes", maxBytes)
+	}
+	installer, err := entry.Open()
+	if err != nil {
+		return nil, fmt.Errorf("open installer ZIP entry: %w", err)
+	}
+	defer installer.Close()
+	return stageInstallerImage(installer, "", maxBytes)
+}
+
+func validateInstallerVerification(expectedSHA string, maxBytes int64) error {
 	if len(expectedSHA) != sha256.Size*2 {
-		return nil, fmt.Errorf("invalid installer checksum")
+		return fmt.Errorf("invalid installer checksum")
 	}
 	if _, err := hex.DecodeString(expectedSHA); err != nil || maxBytes < 1 {
-		return nil, fmt.Errorf("invalid installer checksum or size limit")
+		return fmt.Errorf("invalid installer checksum or size limit")
 	}
+	return nil
+}
+
+// expectedSHA is empty only when the reader comes from an already verified ZIP.
+func stageInstallerImage(reader io.Reader, expectedSHA string, maxBytes int64) (*StagedInstaller, error) {
 	root := GetInstallDir()
 	if root == "" {
 		return nil, fmt.Errorf("APPDATA environment variable not set")
@@ -58,10 +110,9 @@ func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64
 	if err := createPrivateUpdateDirectory(directory); err != nil {
 		return nil, err
 	}
-	expectedSHA = strings.ToLower(expectedSHA)
-	stage := &StagedInstaller{path: filepath.Join(directory, "focusd_setup.exe"), directory: directory}
+	stage := &StagedInstaller{path: filepath.Join(directory, installerFilename), directory: directory}
+	hash := sha256.New()
 	if err := WritePrivateFileAtomic(stage.path, func(writer io.Writer) error {
-		hash := sha256.New()
 		written, err := io.Copy(io.MultiWriter(writer, hash), io.LimitReader(reader, maxBytes+1))
 		if err != nil {
 			return fmt.Errorf("write installer: %w", err)
@@ -69,8 +120,7 @@ func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64
 		if written > maxBytes {
 			return fmt.Errorf("installer exceeds %d byte limit", maxBytes)
 		}
-		actual := hex.EncodeToString(hash.Sum(nil))
-		if actual != expectedSHA {
+		if expectedSHA != "" && hex.EncodeToString(hash.Sum(nil)) != expectedSHA {
 			return fmt.Errorf("installer checksum mismatch")
 		}
 		return nil
@@ -78,7 +128,7 @@ func StageVerifiedInstaller(reader io.Reader, expectedSHA string, maxBytes int64
 		stage.Close()
 		return nil, err
 	}
-	file, err := lockVerifiedInstaller(stage.path, expectedSHA)
+	file, err := lockVerifiedInstaller(stage.path, hex.EncodeToString(hash.Sum(nil)))
 	if err != nil {
 		stage.Close()
 		return nil, err
@@ -102,7 +152,7 @@ func CleanInstalledUpdateCache() error {
 		return fmt.Errorf("APPDATA environment variable not set")
 	}
 	updates := filepath.Join(root, "updates")
-	if err := validatePrivateFilePath(filepath.Join(updates, "focusd_setup.exe")); err != nil {
+	if err := validatePrivateFilePath(filepath.Join(updates, installerFilename)); err != nil {
 		return err
 	}
 	if err := cleanupUpdateStages(updates, 0); err != nil && !os.IsNotExist(err) {
@@ -144,7 +194,7 @@ func cleanupUpdateStages(updates string, minAge time.Duration) error {
 		}
 		recognized := true
 		for _, file := range files {
-			if file.IsDir() || (file.Name() != "focusd_setup.exe" && file.Name() != "launch.ps1" && file.Name() != "ready.json" && file.Name() != "failed.txt" && file.Name() != "acknowledged" && file.Name() != "locked") || rejectReparsePath(filepath.Join(directory, file.Name())) != nil {
+			if file.IsDir() || (file.Name() != installerFilename && file.Name() != "launch.ps1" && file.Name() != "ready.json" && file.Name() != "failed.txt" && file.Name() != "acknowledged" && file.Name() != "locked") || rejectReparsePath(filepath.Join(directory, file.Name())) != nil {
 				recognized = false
 				break
 			}
@@ -152,7 +202,7 @@ func cleanupUpdateStages(updates string, minAge time.Duration) error {
 		if !recognized {
 			continue
 		}
-		image := filepath.Join(directory, "focusd_setup.exe")
+		image := filepath.Join(directory, installerFilename)
 		if err := os.Remove(image); err != nil && !os.IsNotExist(err) {
 			continue
 		}

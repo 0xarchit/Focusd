@@ -7,6 +7,9 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 jobs:
   release:
@@ -48,11 +51,7 @@ jobs:
           echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
 
       - name: Build
-        env:
-          CGO_ENABLED: 0
-        run: |
-          go build -ldflags="-s -w -X 'focusd/system.Version=${{ env.VERSION }}'" -trimpath -o focusd.exe ./cmd/focusd
-          go build -ldflags="-s -w -H=windowsgui -X 'focusd/system.Version=${{ env.VERSION }}'" -trimpath -o focusd_daemon.exe ./cmd/focusd_daemon
+        run: .\scripts\build-windows.ps1 -Version $env:VERSION -Installer
 
       - name: Check release binaries for Go vulnerabilities
         run: |
@@ -61,31 +60,31 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Build NSIS Installer
-        run: |
-          makensis /DVERSION=${{ env.VERSION }} installer.nsi
-
-      - name: Build Portable Archive
+      - name: Build Windows Archives
         shell: powershell
         run: |
-          $stage = Join-Path $env:RUNNER_TEMP "focusd-portable"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item focusd.exe, focusd_daemon.exe $stage
+          Compress-Archive -LiteralPath focusd_setup.exe -DestinationPath focusd_setup.zip
           $zip = "focusd-v${{ env.VERSION }}-windows-amd64.zip"
-          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
-          Remove-Item -Recurse -Force $stage
+          Compress-Archive -LiteralPath focusd.exe, focusd_daemon.exe -DestinationPath $zip
 
-      # Releases are unsigned (no certificate); these hashes are the integrity
-      # mechanism. Generated last so they cover the shipped bytes.
+      # The built-in updater consumes this checksum format and filename.
       - name: Generate Checksum
         shell: powershell
         run: |
           $lines = @()
-          foreach ($f in @("focusd_setup.exe", "focusd-v${{ env.VERSION }}-windows-amd64.zip")) {
+          foreach ($f in @("focusd_setup.zip", "focusd-v${{ env.VERSION }}-windows-amd64.zip")) {
             $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
             $lines += "$hash  $f"
           }
           $lines | Out-File -FilePath checksums.txt -Encoding ASCII
+
+      - name: Attest release artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            focusd_setup.zip
+            focusd-v${{ env.VERSION }}-windows-amd64.zip
+            checksums.txt
 
       - name: Generate Release Notes
         env:
@@ -99,7 +98,7 @@ jobs:
           name: focusd v${{ env.VERSION }}
           body_path: release_notes.md
           files: |
-            focusd_setup.exe
+            focusd_setup.zip
             focusd-v${{ env.VERSION }}-windows-amd64.zip
             checksums.txt
           # The workflow-level contents: write permission covers the built-in

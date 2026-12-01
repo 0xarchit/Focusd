@@ -3,6 +3,8 @@
 package system
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -28,6 +30,83 @@ func TestVerifiedInstallerStageRejectsBadHashAndOversize(t *testing.T) {
 		if stage, err := StageVerifiedInstaller(strings.NewReader(test.content), test.hash, test.limit); err == nil || stage != nil {
 			t.Fatalf("invalid installer accepted: stage=%v err=%v", stage, err)
 		}
+	}
+	stages, err := filepath.Glob(filepath.Join(GetInstallDir(), "updates", "stage-*"))
+	if err != nil || len(stages) != 0 {
+		t.Fatalf("failed stages remain=%v err=%v", stages, err)
+	}
+}
+
+func installerArchive(t *testing.T, name, content string, mode os.FileMode, extra bool) string {
+	t.Helper()
+	var data bytes.Buffer
+	archive := zip.NewWriter(&data)
+	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+	header.SetMode(mode)
+	entry, err := archive.CreateHeader(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if extra {
+		if _, err := archive.Create("unrelated.exe"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return data.String()
+}
+
+func TestVerifiedInstallerZIPStagesLockedImage(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	archive := installerArchive(t, installerFilename, "installer", 0644, false)
+	stage, err := StageVerifiedInstallerZIP(strings.NewReader(archive), installerHash(archive), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Close()
+	data, err := os.ReadFile(stage.path)
+	if err != nil || string(data) != "installer" {
+		t.Fatalf("staged image=%q err=%v", data, err)
+	}
+	if err := os.Remove(stage.path); err == nil {
+		t.Fatal("verified image permitted deletion")
+	}
+}
+
+func TestVerifiedInstallerZIPRejectsInvalidPackages(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	valid := installerArchive(t, installerFilename, "installer", 0644, false)
+	for _, test := range []struct {
+		name, data, checksum string
+		limit                int64
+	}{
+		{"checksum mismatch", valid, installerHash("wrong"), 1024},
+		{"download too large", valid, installerHash(valid), 10},
+		{"malformed ZIP", "not a ZIP", "", 1024},
+		{"nested path", installerArchive(t, "subdir/"+installerFilename, "installer", 0644, false), "", 1024},
+		{"symbolic link", installerArchive(t, installerFilename, "target", os.ModeSymlink|0777, false), "", 1024},
+		{"extra payload", installerArchive(t, installerFilename, "installer", 0644, true), "", 1024},
+		{"empty installer", installerArchive(t, installerFilename, "", 0644, false), "", 1024},
+		{"expanded installer too large", installerArchive(t, installerFilename, strings.Repeat("x", 1025), 0644, false), "", 1024},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checksum := test.checksum
+			if checksum == "" {
+				checksum = installerHash(test.data)
+			}
+			stage, err := StageVerifiedInstallerZIP(strings.NewReader(test.data), checksum, test.limit)
+			if stage != nil {
+				stage.Close()
+			}
+			if err == nil || stage != nil {
+				t.Fatalf("invalid ZIP accepted: stage=%v err=%v", stage, err)
+			}
+		})
 	}
 	stages, err := filepath.Glob(filepath.Join(GetInstallDir(), "updates", "stage-*"))
 	if err != nil || len(stages) != 0 {

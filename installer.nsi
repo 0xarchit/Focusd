@@ -2,6 +2,12 @@
   !define VERSION "0.0.0"
 !endif
 
+SetCompressor zlib
+
+!ifndef PE_VERSION
+  !define PE_VERSION "0.0.0.0"
+!endif
+
 !ifndef BINARY_DIR
   !define BINARY_DIR "."
 !endif
@@ -16,6 +22,16 @@
 ; registry, and the user PATH. No elevation is needed or wanted.
 RequestExecutionLevel user
 
+!define APP_PUBLISHER "0xarchit"
+!define APP_URL "https://github.com/0xarchit/Focusd"
+VIProductVersion "${PE_VERSION}"
+VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey "FileDescription" "Focusd Installer"
+VIAddVersionKey "FileVersion" "${PE_VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 0xArchit"
+VIAddVersionKey "OriginalFilename" "focusd_setup.exe"
+VIAddVersionKey "ProductName" "Focusd"
+VIAddVersionKey "ProductVersion" "${VERSION}"
 
 Name "Focusd"
 OutFile "${OUTPUT_FILE}"
@@ -144,7 +160,8 @@ Section "Install"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Focusd Screen Time Tracker"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "0xarchit"
+  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKCU "${UNINST_KEY}" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" '"$INSTDIR\focusd.exe"'
 
   WriteUninstaller "$INSTDIR\uninstall.exe"

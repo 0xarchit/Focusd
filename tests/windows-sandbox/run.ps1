@@ -20,15 +20,13 @@ try {
 
     foreach ($version in '1.0.0', '1.0.1') {
         $payload = Join-Path $inputs $version
-        New-Item -ItemType Directory -Path $payload | Out-Null
-        & go build -trimpath -ldflags="-s -w -X 'focusd/system.Version=$version'" -o (Join-Path $payload 'focusd.exe') ./cmd/focusd
-        if ($LASTEXITCODE -ne 0) { throw "CLI build $version failed." }
-        & go build -trimpath -ldflags="-s -w -H=windowsgui -X 'focusd/system.Version=$version'" -o (Join-Path $payload 'focusd_daemon.exe') ./cmd/focusd_daemon
-        if ($LASTEXITCODE -ne 0) { throw "Daemon build $version failed." }
+        & .\scripts\build-windows.ps1 -Version $version -OutputDirectory $payload -Installer
         $setup = Join-Path $inputs "focusd-setup-$version.exe"
-        & makensis /V2 /WX "/DVERSION=$version" "/DBINARY_DIR=$payload" "/DOUTPUT_FILE=$setup" installer.nsi
-        if ($LASTEXITCODE -ne 0) { throw "NSIS test build $version failed." }
-        (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash | Set-Content -LiteralPath "$setup.sha256"
+        $zip = Join-Path $inputs "focusd-setup-$version.zip"
+        $installer = Join-Path $payload 'focusd_setup.exe'
+        Compress-Archive -LiteralPath $installer -DestinationPath $zip
+        Move-Item -LiteralPath $installer -Destination $setup
+        (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash | Set-Content -LiteralPath "$zip.sha256"
     }
 } finally {
     Pop-Location

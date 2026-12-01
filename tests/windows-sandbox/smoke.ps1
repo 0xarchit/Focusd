@@ -3,6 +3,7 @@ $log = 'C:\FocusdResults\smoke.log'
 $inputDirectory = 'C:\FocusdInput'
 $version1 = Join-Path $inputDirectory 'focusd-setup-1.0.0.exe'
 $version2 = Join-Path $inputDirectory 'focusd-setup-1.0.1.exe'
+$updateZip = Join-Path $inputDirectory 'focusd-setup-1.0.1.zip'
 $launcher = Join-Path $inputDirectory 'launch-update.exe'
 $install = Join-Path $env:APPDATA 'focusd'
 $cli = Join-Path $install 'focusd.exe'
@@ -89,10 +90,20 @@ function Assert-UserRegistry($path) {
 
 function Assert-Payload($version) {
     foreach ($name in 'focusd.exe', 'focusd_daemon.exe') {
-        $actual = (Get-FileHash -LiteralPath (Join-Path $install $name)).Hash
+        $path = Join-Path $install $name
+        $actual = (Get-FileHash -LiteralPath $path).Hash
         $expected = (Get-FileHash -LiteralPath (Join-Path $inputDirectory "$version\$name")).Hash
         Assert-Result ($actual -eq $expected) "$name matches the $version build"
+        Assert-FocusdVersionInfo $path $version $name
     }
+}
+
+function Assert-FocusdVersionInfo($path, $version, $name) {
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+    $valid = $info.ProductName -ceq 'Focusd' -and $info.CompanyName -ceq '0xarchit' -and
+        $info.OriginalFilename -ceq $name -and $info.ProductVersion -ceq $version -and
+        $info.FileVersion -ceq "$version.0" -and $info.FileDescription -and $info.LegalCopyright
+    Assert-Result $valid "$name publishes Windows version details for $version"
 }
 
 function Find-FocusdToast($title) {
@@ -217,12 +228,16 @@ function Invoke-InteractiveInstall($startAtSignIn, $launchNow) {
 
 try {
     Write-Result 'START'
+    Assert-FocusdVersionInfo $version1 '1.0.0' 'focusd_setup.exe'
+    Assert-FocusdVersionInfo $version2 '1.0.1' 'focusd_setup.exe'
     Set-UserPath $baseUserPath
     New-ItemProperty -LiteralPath 'HKCU:\Environment' -Name FocusdSmokeSentinel -Value 'keep' -Force | Out-Null
     if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
     New-ItemProperty -LiteralPath $runKey -Name FocusdSmokeSentinel -Value $unrelatedStartup -Force | Out-Null
     Invoke-SilentInstaller $version1
     Assert-Result ((Get-InstalledVersion) -eq '1.0.0') 'silent fresh install registers the release'
+    $publisher = Get-ItemProperty -LiteralPath $uninstallKey -Name URLInfoAbout
+    Assert-Result ($publisher.URLInfoAbout -ceq 'https://github.com/0xarchit/Focusd') 'installed app links to the Focusd repository'
     Assert-Payload '1.0.0'
     Assert-Result (-not (Get-StartupEntry)) 'silent fresh install leaves sign-in startup off'
     Assert-Result (-not (Test-DaemonRunning)) 'silent fresh install does not start tracking'
@@ -236,15 +251,16 @@ try {
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $install 'config.json') -Encoding Ascii
 
     $badDigest = '0' * 64
-    $badUpdate = Start-Process -FilePath $launcher -ArgumentList "`"$version2`" $badDigest" -PassThru -Wait -WindowStyle Hidden
-    Assert-Result ($badUpdate.ExitCode -eq 1) 'native updater rejects an invalid checksum'
+    $badUpdate = Start-Process -FilePath $launcher -ArgumentList "`"$updateZip`" $badDigest" -PassThru -Wait -WindowStyle Hidden
+    Assert-Result ($badUpdate.ExitCode -eq 1) 'native updater rejects an invalid ZIP checksum'
     Assert-Result ((Get-InstalledVersion) -eq '1.0.0') 'invalid update leaves the installed release intact'
 
-    $digest = (Get-Content -LiteralPath "$version2.sha256" -Raw).Trim()
-    $update = Start-Process -FilePath $launcher -ArgumentList "`"$version2`" $digest" -PassThru -WindowStyle Hidden
+    $digest = (Get-Content -LiteralPath "$updateZip.sha256" -Raw).Trim()
+    $update = Start-Process -FilePath $launcher -ArgumentList "`"$updateZip`" $digest" -PassThru -WindowStyle Hidden
     if (-not $update.WaitForExit(15000)) { throw 'Native test launcher blocked waiting for the installer.' }
-    Assert-Result ($update.ExitCode -eq 0) 'native updater starts the verified installer'
+    Assert-Result ($update.ExitCode -eq 0) 'native updater starts the installer from the verified ZIP'
     Wait-ForResult { (Get-InstalledVersion) -eq '1.0.1' -and (Test-DaemonRunning) } 'upgrade installs the next release and starts the daemon after the launcher exits'
+    Wait-ForResult { Test-Path -LiteralPath (Join-Path $install 'ipc.endpoint.json') } 'upgraded daemon is ready before the next installer run'
     Assert-Payload '1.0.1'
     Assert-Result (-not (Get-StartupEntry)) 'native upgrade preserves startup off'
     Assert-UserRegistry $installedUserPath

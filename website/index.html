@@ -427,7 +427,7 @@ focusd browser add zen.exe   <span class="c-com">register a custom browser</span
     </details>
     <details>
       <summary>How does the auto-update work?</summary>
-      <p>Run <code>focusd update</code>. It queries <code>api.github.com/repos/0xarchit/focusd/releases/latest</code>, downloads <code>focusd_setup.exe</code> for that tag, stops the running daemon, and launches the NSIS installer with a UAC elevation prompt. The daemon restarts after the install completes. Nothing runs automatically - you invoke it when you want it.</p>
+      <p>Run <code>focusd update</code> to verify and install the latest release. The daemon restarts after installation. If you’re upgrading from v3.1.0 or earlier to a ZIP-only release, extract <code>focusd_setup.zip</code> and run <code>focusd_setup.exe</code> once to get the updated command.</p>
     </details>
   </div>
 </section>
@@ -442,7 +442,7 @@ focusd browser add zen.exe   <span class="c-com">register a custom browser</span
     <a class="btn btn--solid btn--lg" href="https://github.com/0xarchit/focusd/releases/latest" rel="noopener">Download focusd</a>
     <a class="btn btn--ghost btn--lg" href="https://github.com/0xarchit/focusd" rel="noopener">Read the source</a>
   </div>
-  <p class="close__foot"><code>focusd_setup.exe</code> · Windows 10 / 11 · x64 · MIT</p>
+  <p class="close__foot">Extract the installer ZIP, then run <code>focusd_setup.exe</code> · Windows 10 / 11 · x64 · MIT</p>
 </section>
 
 </main>

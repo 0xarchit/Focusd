@@ -63,10 +63,7 @@ flowchart LR
     daemon --> config
 ```
 
-**Command Prompt**:
-```cmd
-curl -L -o focusd_setup.exe "https://github.com/0xarchit/focusd/releases/latest/download/focusd_setup.exe" && focusd_setup.exe
-```
+Download the Windows installer from the [latest release](https://github.com/0xarchit/focusd/releases/latest). For ZIP releases, extract `focusd_setup.zip`, then run `focusd_setup.exe` from the extracted folder.
 
 The NSIS installer (`installer.nsi`) installs both binaries to `%APPDATA%\focusd`, adds that directory to your user `PATH`, and registers Focusd in **Add/Remove Programs**. On a fresh install, starting at sign-in and launching the daemon immediately are separate options, both off by default. A silent fresh install leaves both off. Upgrades preserve your sign-in startup setting.
 
@@ -117,9 +114,11 @@ Whitelisted executables are skipped entirely by the tracker (never recorded).
 Export all history from Settings, or the selected date range with `e` in Stats. CSV and JSON files are saved to `%USERPROFILE%\Downloads`. Exports use a private Windows ACL and atomic replacement; CSV text is escaped to prevent spreadsheet formulas. You can also open the SQLite database directly at `%APPDATA%\focusd\focusd.db`.
 
 ### Auto-update
-`focusd update` queries `api.github.com/repos/0xarchit/focusd/releases/latest`, downloads `focusd_setup.exe` for that tag, then invokes the installer silently (`/S`). The daemon is stopped before install and restarted afterwards; no elevation prompt appears — the installer is per-user.
+`focusd update` checks the latest GitHub release, verifies `focusd_setup.zip`, then extracts and runs the installer silently. The daemon stops before install and restarts afterwards. The installer runs with per-user permissions.
 
-> **Verification.** The auto-updater fetches the release's published `checksums.txt` and refuses to update when it cannot get a usable SHA-256. It verifies the downloaded installer before Windows launches it and keeps the file locked against changes until the installer exits. Future updates clear completed staging folders. You can use the same checksum file to verify a manual download. Releases are currently unsigned, so expect a SmartScreen "unknown publisher" prompt.
+If you're upgrading from v3.1.0 or earlier to a ZIP-only release, install it manually once to get the ZIP-aware updater.
+
+> **Verification.** The auto-updater verifies the ZIP against `checksums.txt` and keeps the extracted installer locked until it exits. You can use the same SHA-256 checksums for manual downloads. Releases with GitHub build provenance also support `gh attestation verify .\focusd_setup.zip -R 0xarchit/Focusd`. Pass the portable ZIP filename to verify that download. Windows releases are unsigned, so SmartScreen may show an unknown publisher prompt.
 
 ---
 
@@ -277,7 +276,7 @@ focusd is built for privacy by design:
 
 ## Building from Source
 
-**Requirements:** Go **1.26.11 or newer**, Windows (the daemon only runs on Windows). NSIS is required to build the installer.
+**Requirements.** Windows and Go **1.26.11 or newer**, with Go's automatic toolchain selection enabled to pick up the release toolchain from `go.mod`. Install NSIS and add `makensis` to `PATH` to build the installer.
 
 Run `.\tests\windows-sandbox\run.ps1` from PowerShell on a host with Windows Sandbox enabled. It builds the current checkout, then checks startup choices, verified silent upgrades, notifications, and registry cleanup in a disposable guest.
 
@@ -285,24 +284,17 @@ Run `.\tests\windows-sandbox\run.ps1` from PowerShell on a host with Windows San
 git clone https://github.com/0xarchit/focusd.git
 cd focusd
 
-# CLI / TUI binary
-$env:CGO_ENABLED = "0"
-go build -ldflags="-s -w -X 'focusd/system.Version=dev-build'" -trimpath -o focusd.exe ./cmd/focusd
-
-# Silent background daemon
-go build -ldflags="-s -w -H=windowsgui -X 'focusd/system.Version=dev-build'" -trimpath -o focusd_daemon.exe ./cmd/focusd_daemon
-
-# NSIS installer (optional)
-makensis /DVERSION=dev-build installer.nsi
+# Build the CLI, background daemon, and installer.
+.\scripts\build-windows.ps1 -Installer
 ```
 
-Replace `dev-build` with the release version. The `-X 'focusd/system.Version=...'` ldflag is read at runtime by `focusd version` and the update checker.
+Run the script without `-Installer` to build the two executables only. Pass `-Version X.Y.Z` to set the application and Windows file versions for a release build.
 
 ### CI
 
 | Workflow | Trigger | Output |
 |----------|---------|--------|
-| `.github/workflows/release.yml` | Push of a `vX.Y.Z` tag | Builds both binaries, NSIS installer, SHA-256 `checksums.txt`, release notes with a checked raw-changelog fallback, publishes a GitHub Release. |
+| `.github/workflows/release.yml` | Push of a `vX.Y.Z` tag | Publishes the installer ZIP, portable ZIP, SHA-256 checksums, GitHub build provenance, and release notes. |
 | `.github/workflows/test_build.yml` | Push to `test` branch | Builds an unsigned dev installer, uploads as a 5-day artifact. |
 | `.github/workflows/deploy-site.yml` | Push to `main`/`master` touching `website/**` | Deploys the static site under `website/` to GitHub Pages (`focusd.0xarchit.is-a.dev`). |
 

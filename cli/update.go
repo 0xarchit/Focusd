@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -178,38 +179,43 @@ func checksumsURL(version string) string {
 		system.RepoOwner, system.RepoName, version)
 }
 
-func installerURL(version string) string {
-	return fmt.Sprintf("https://github.com/%s/%s/releases/download/v%s/focusd_setup.exe",
-		system.RepoOwner, system.RepoName, version)
+func installerURL(version, asset string) string {
+	return fmt.Sprintf("https://github.com/%s/%s/releases/download/v%s/%s",
+		system.RepoOwner, system.RepoName, version, asset)
 }
 
-// fetchExpectedSHA256 reads the published checksum for the installer. An empty
-// result means the release has no usable checksum and the caller must refuse to
-// run the download.
-func fetchExpectedSHA256(version string) (string, error) {
+// fetchInstallerAsset prefers the ZIP and supports older releases that published an EXE.
+func fetchInstallerAsset(version string) (asset, checksum string, err error) {
 	resp, err := metaClient.Get(checksumsURL(version))
 	if err != nil {
-		return "", fmt.Errorf("could not fetch checksums: %w", err)
+		return "", "", fmt.Errorf("could not fetch checksums: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("checksum fetch returned status %d", resp.StatusCode)
+		return "", "", fmt.Errorf("checksum fetch returned status %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
-	sum, err := parseChecksumFor(string(body), installerAssetName)
-	if err != nil {
-		return "", err
+	manifest := string(body)
+	sum, err := parseChecksumFor(manifest, installerZIPAssetName)
+	if !errors.Is(err, errNoInstallerChecksum) {
+		return installerZIPAssetName, sum, err
 	}
-	return sum, nil
+	sum, err = parseChecksumFor(manifest, installerAssetName)
+	return installerAssetName, sum, err
 }
 
-const installerAssetName = "focusd_setup.exe"
+const (
+	installerAssetName    = "focusd_setup.exe"
+	installerZIPAssetName = "focusd_setup.zip"
+)
+
+var errNoInstallerChecksum = errors.New("no checksum published")
 
 // parseChecksumFor pulls the SHA-256 for one asset out of a sha256sum-style
 // manifest. It returns an error rather than an empty string so a caller can
@@ -229,7 +235,7 @@ func parseChecksumFor(manifest, asset string) (string, error) {
 		}
 		return sum, nil
 	}
-	return "", fmt.Errorf("no checksum published for %s", asset)
+	return "", fmt.Errorf("%w for %s", errNoInstallerChecksum, asset)
 }
 
 func isHex(s string) bool {
@@ -280,6 +286,9 @@ var (
 	stageInstaller = func(reader io.Reader, expected string, limit int64) (updateStage, error) {
 		return system.StageVerifiedInstaller(reader, expected, limit)
 	}
+	stageInstallerZIP = func(reader io.Reader, expected string, limit int64) (updateStage, error) {
+		return system.StageVerifiedInstallerZIP(reader, expected, limit)
+	}
 	prepareForUpdate = prepareUpdateProcesses
 	updateRPC        = coreapi.Call
 	updateEndpoint   = coreapi.ReadEndpoint
@@ -287,14 +296,14 @@ var (
 )
 
 func performUpdate(version string) error {
-	expectedHash, err := fetchExpectedSHA256(version)
+	asset, expectedHash, err := fetchInstallerAsset(version)
 	if err != nil {
 		return fmt.Errorf("refusing to update without a verified checksum: %w", err)
 	}
 
 	ui.PrintStatus("Downloading update...", "0%", false)
 
-	resp, err := downloadClient.Get(installerURL(version))
+	resp, err := downloadClient.Get(installerURL(version, asset))
 	if err != nil {
 		return fmt.Errorf("download failed: %w", err)
 	}
@@ -307,7 +316,11 @@ func performUpdate(version string) error {
 	if resp.ContentLength > maxInstallerBytes {
 		return fmt.Errorf("installer exceeds %d byte limit", maxInstallerBytes)
 	}
-	stage, err := stageInstaller(resp.Body, expectedHash, maxInstallerBytes)
+	verify := stageInstaller
+	if asset == installerZIPAssetName {
+		verify = stageInstallerZIP
+	}
+	stage, err := verify(resp.Body, expectedHash, maxInstallerBytes)
 	if err != nil {
 		return fmt.Errorf("verify installer: %w", err)
 	}
