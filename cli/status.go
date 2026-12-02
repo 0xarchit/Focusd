@@ -21,8 +21,7 @@ func runStatus() {
 	response, stateErr := coreapi.Call(coreapi.Request{Command: "status"})
 	isRunning := stateErr == nil && response.OK
 	var daemon struct {
-		Clock storage.ClockState `json:"clock"`
-		Error string             `json:"error"`
+		Error string `json:"error"`
 	}
 	if isRunning {
 		stateErr = json.Unmarshal(response.Data, &daemon)
@@ -52,17 +51,14 @@ func runStatus() {
 
 	if storage.IsPaused() {
 		ui.PrintWarn("Tracking: PAUSED")
-	} else if daemon.Clock.Incident != nil || daemon.Error != "" || storage.TimeGuarded() {
-		ui.PrintWarn("Tracking: WAITING FOR CLOCK DECISION")
+	} else if daemon.Error != "" {
+		ui.PrintWarn(fmt.Sprintf("Tracking: TEMPORARILY UNAVAILABLE (%s)", daemon.Error))
 	} else if stateErr != nil {
 		ui.PrintWarn("Tracking: UNKNOWN (daemon state unavailable)")
 	} else if isRunning {
 		ui.PrintOK("Tracking: ACTIVE")
 	} else {
 		ui.PrintInfo("Tracking: INACTIVE (daemon not running)")
-	}
-	if daemon.Clock.Incident != nil {
-		fmt.Printf("  Clock warning: %s\n  Open 'focusd tui' to continue, reset history, or turn off.\n", daemon.Clock.Incident.Reason)
 	}
 
 	fmt.Println()

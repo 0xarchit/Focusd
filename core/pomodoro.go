@@ -3,9 +3,7 @@ package core
 import (
 	"fmt"
 	"focusd/coreapi"
-	"focusd/storage"
 	"focusd/system"
-	"time"
 )
 
 // pomodoroNotify is the toast channel for timer completion; tests swap it.
@@ -29,20 +27,9 @@ func CheckPomodoroCompletion() {
 	}
 	sample, err := system.ReadClockSample()
 	if err != nil {
-		_ = guard.ReportFault(time.Time{}, err.Error())
 		return
 	}
-	event, err := guard.Observe(sample, true)
-	if err != nil || event.Incident != nil {
-		if err != nil {
-			_ = guard.ReportFault(event.LastSafe, err.Error())
-		}
-		if accepted := guard.State().Accepted; accepted != nil {
-			_ = coreapi.FreezePomodoroAtSample(system.ClockSample{WallUTC: accepted.WallUTC, InterruptTicks: accepted.InterruptTicks, UnbiasedTicks: accepted.UnbiasedTicks, BootID: accepted.BootID})
-		}
-		return
-	}
-	if storage.TimeGuarded() {
+	if _, err := guard.Observe(sample, true); err != nil {
 		return
 	}
 	coreapi.CheckPomodoroAndNotify(pomodoroNotify)
@@ -74,21 +61,15 @@ func ChangePomodoro(start bool, minutes int) error {
 	if err != nil {
 		return err
 	}
+	if !start {
+		return coreapi.StopPomodoro()
+	}
 	sample, err := system.ReadClockSample()
 	if err != nil {
-		_ = guard.ReportFault(time.Time{}, err.Error())
 		return err
 	}
-	event, err := guard.Observe(sample, true)
-	if err != nil {
-		_ = guard.ReportFault(event.LastSafe, err.Error())
+	if _, err := guard.Observe(sample, true); err != nil {
 		return err
 	}
-	if start && event.Incident != nil {
-		return fmt.Errorf("resolve the clock warning before starting a timer")
-	}
-	if start {
-		return coreapi.StartPomodoro(minutes)
-	}
-	return coreapi.StopPomodoro()
+	return coreapi.StartPomodoro(minutes)
 }

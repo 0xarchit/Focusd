@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"focusd/coreapi"
@@ -38,7 +37,6 @@ type resetCompletion struct {
 	operation string
 	result    storage.ResetResult
 	err       error
-	request   coreapi.Request
 }
 type daemonStatus struct {
 	Clock         storage.ClockState `json:"clock"`
@@ -66,12 +64,11 @@ type daemonController struct {
 	busy             bool
 	pendingStop      bool
 	guarded          bool
+	needsRecovery    bool
 	fault            string
 	sample           system.ClockSample
 	statusMu         sync.RWMutex
 	status           daemonStatus
-	notifyCancel     context.CancelFunc
-	notifyKey        string
 	reminders        reminderState
 }
 
@@ -87,22 +84,13 @@ func (t *Tracker) startControlled() error {
 	if err != nil {
 		return err
 	}
-	c := &daemonController{tracker: t, guard: guard, generation: generation,
+	c := &daemonController{tracker: t, guard: guard, generation: generation, needsRecovery: true,
 		requests: make(chan controllerRequest, controllerQueueSize), completed: make(chan resetCompletion, 1),
 		clients: make(map[string]clientLease), confirmations: make(map[string]resetConfirmation), operations: make(map[string]coreapi.Response), resetRequests: make(map[string]string), shutdownClients: make(map[string]bool)}
 	t.controller = c
 	c.observe(true)
 	if !c.guarded {
-		if err := t.recoverOrphanedSession(); err != nil {
-			if t.calendarErr != nil {
-				c.enterGuard(ClockEvent{}, err)
-			} else {
-				return err
-			}
-		}
-		if !c.guarded {
-			storage.EnforceRetention()
-		}
+		storage.EnforceRetention()
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -142,7 +130,6 @@ func (t *Tracker) startControlled() error {
 			if c.busy {
 				c.finishReset(<-c.completed)
 			}
-			c.cancelNotification()
 			if !c.guarded {
 				c.observe(false)
 				if !c.guarded {
@@ -152,7 +139,7 @@ func (t *Tracker) startControlled() error {
 			t.mu.Lock()
 			hasWork := t.currentSession != nil || len(t.pendingSessions) > 0
 			t.mu.Unlock()
-			if hasWork {
+			if hasWork && !c.needsRecovery {
 				t.flushPendingSessions()
 			}
 			if err := c.guard.Persist(); err != nil {
@@ -176,7 +163,6 @@ func (t *Tracker) startControlled() error {
 			}
 			c.pruneClients()
 			c.refreshStatus()
-			c.offerClockNotification()
 		case <-pollTicker.C:
 			if c.busy || c.guarded {
 				continue
@@ -268,6 +254,7 @@ func (c *daemonController) refreshStatus() {
 	c.statusMu.Lock()
 	defer c.statusMu.Unlock()
 	c.status.Clock = c.guard.State()
+	c.status.Clock.Incident = nil
 	c.status.ActiveClients = len(c.clients)
 	if !c.busy {
 		c.status.ManualPaused = storage.IsPaused()
@@ -296,11 +283,18 @@ func (c *daemonController) observe(startup bool) {
 		return
 	}
 	event, err := c.guard.Observe(sample, startup)
-	if err != nil || event.Incident != nil {
+	if err != nil {
 		c.enterGuard(event, err)
 		return
 	}
-	if event.Slept || event.ZoneChanged {
+	if c.needsRecovery {
+		if err := c.tracker.recoverOrphanedSession(); err != nil {
+			c.enterGuard(ClockEvent{}, err)
+			return
+		}
+		c.needsRecovery = false
+	}
+	if event.Slept || event.ZoneChanged || event.Discontinuity {
 		c.tracker.mu.Lock()
 		c.tracker.closeCurrentSessionAt(event.LastSafe)
 		c.tracker.mu.Unlock()
@@ -327,24 +321,10 @@ func (c *daemonController) checkCalendarFault() bool {
 	return true
 }
 func (c *daemonController) enterGuard(event ClockEvent, err error) {
-	if err != nil {
-		c.fault = err.Error()
-		if reportErr := c.guard.ReportFault(c.sample.WallUTC, err.Error()); reportErr != nil {
-			c.fault = reportErr.Error()
-		}
-	}
+	c.fault = err.Error()
 	safe := event.LastSafe
-	state := c.guard.State()
-	if state.Incident != nil {
-		safe = state.Incident.LastSafe
-	}
 	if safe.IsZero() {
 		safe = c.sample.WallUTC
-	}
-	if safe.IsZero() {
-		if state.Accepted != nil {
-			safe = state.Accepted.WallUTC
-		}
 	}
 	c.tracker.mu.Lock()
 	if safe.IsZero() && c.tracker.currentSession != nil {
@@ -355,22 +335,13 @@ func (c *daemonController) enterGuard(event ClockEvent, err error) {
 		// Keep the last committed heartbeat for recovery after calendar conversion
 		// becomes available; never write a guessed date or a later unsafe endpoint.
 		c.tracker.currentSession = nil
+		c.tracker.calendarErr = nil
+		c.needsRecovery = true
 	}
 	hasPending := len(c.tracker.pendingSessions) > 0
 	c.tracker.mu.Unlock()
-	if hasPending {
+	if hasPending && !c.needsRecovery {
 		c.tracker.flushPendingSessions()
-	}
-	if !c.sample.WallUTC.IsZero() {
-		err = coreapi.FreezePomodoroAtSample(c.sample)
-	} else if state.Accepted != nil {
-		accepted := state.Accepted
-		err = coreapi.FreezePomodoroAtSample(system.ClockSample{WallUTC: accepted.WallUTC, InterruptTicks: accepted.InterruptTicks, UnbiasedTicks: accepted.UnbiasedTicks, BootID: accepted.BootID})
-	} else if !safe.IsZero() {
-		err = coreapi.FreezePomodoroAt(safe)
-	}
-	if err != nil {
-		c.fault = err.Error()
 	}
 	c.guarded = true
 	c.reminders.setPresent(time.Now(), false)
@@ -389,56 +360,6 @@ func (c *daemonController) pruneClients() {
 		}
 	}
 }
-func (c *daemonController) cancelNotification() {
-	if c.notifyCancel != nil {
-		c.notifyCancel()
-		c.notifyCancel = nil
-	}
-	c.notifyKey = ""
-}
-func (c *daemonController) offerClockNotification() {
-	state := c.guard.State()
-	if sample, err := system.ReadClockSample(); err == nil {
-		presences, presenceErr := coreapi.ReadTUIPresences(sample)
-		if presenceErr != nil || len(presences) > 0 {
-			c.cancelNotification()
-			return
-		}
-	}
-	if state.Incident == nil || len(c.clients) > 0 || c.busy {
-		c.cancelNotification()
-		return
-	}
-	key := fmt.Sprintf("%s:%d", state.Incident.ID, state.Incident.Revision)
-	if c.notifyKey == key {
-		return
-	}
-	c.cancelNotification()
-	ctx, cancel := context.WithCancel(c.tracker.ctx)
-	c.notifyCancel = cancel
-	incident := *state.Incident
-	if ShowClockRecoveryNotification(ctx, state, func(action string, confirmed bool) {
-		id, _ := randomClockID()
-		request := coreapi.Request{Version: coreapi.ProtocolVersion, Command: "clock-resolve", Token: c.tracker.ipcToken, Generation: c.generation, RequestID: id, IncidentID: incident.ID, Revision: incident.Revision, Action: action}
-		response := c.tracker.SubmitRequest(request)
-		if confirmed && response.State == "confirmation-required" {
-			var data struct {
-				Token string `json:"confirm_token"`
-			}
-			_ = json.Unmarshal(response.Data, &data)
-			request.Confirm = true
-			request.ConfirmToken = data.Token
-			request.RequestID, _ = randomClockID()
-			c.tracker.SubmitRequest(request)
-		}
-	}) {
-		c.notifyKey = key
-	} else {
-		cancel()
-		c.notifyCancel = nil
-	}
-}
-
 func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 	response := coreapi.Response{Version: coreapi.ProtocolVersion, Generation: c.generation, RequestID: request.RequestID}
 	if err := coreapi.ValidateRequest(request); err != nil {
@@ -515,7 +436,6 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 		lease.bootID = request.BootID
 		lease.expires = time.Now().Add(time.Duration(max(5, request.LeaseSeconds)) * time.Second)
 		c.clients[request.ClientID] = lease
-		c.cancelNotification()
 		response.OK = true
 		response.Data = c.data(request.ClientID)
 		return response
@@ -544,7 +464,7 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 	case "timer-start":
 		c.observe(false)
 		if c.guarded {
-			response.Error = "resolve the clock warning before starting a timer"
+			response.Error = "timer unavailable while reading the system clock"
 			break
 		}
 		if err := coreapi.StartPomodoro(request.DurationMinutes); err != nil {
@@ -571,61 +491,19 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 				c.tracker.flushCurrentSession()
 			}
 		}
-		c.tracker.flushPendingSessions()
+		if !c.needsRecovery {
+			c.tracker.flushPendingSessions()
+		}
 		response.OK = true
 		c.pendingStop = true
 	case "clock-resolve":
-		incident := c.guard.State().Incident
-		if incident == nil || incident.ID != request.IncidentID || incident.Revision != request.Revision {
-			response.Error = "clock decision is no longer current"
-			break
-		}
-		switch request.Action {
-		case "continue":
-			sample, err := system.ReadClockSample()
-			if err == nil {
-				err = c.tracker.recoverOrphanedSession()
-			}
-			if err == nil {
-				err = coreapi.ResumeFrozenPomodoroAt(sample.WallUTC)
-			}
-			if err == nil {
-				err = c.guard.Accept(request.IncidentID, request.Revision, sample)
-			}
-			if err != nil {
-				if !sample.WallUTC.IsZero() {
-					_ = coreapi.FreezePomodoroAtSample(sample)
-				}
-				c.enterGuard(ClockEvent{}, err)
-				response.Error = err.Error()
-				break
-			}
-			c.sample = sample
-			c.tracker.mu.Lock()
-			c.tracker.calendarErr = nil
-			c.tracker.mu.Unlock()
-			c.guarded = false
-			c.fault = ""
-			c.cancelNotification()
-			response.OK = true
-		case "reset":
-			return c.requestReset(request, response)
-		case "off":
-			if err := coreapi.StopPomodoro(); err != nil {
-				response.Error = err.Error()
-				break
-			}
-			response.OK = true
-			c.pendingStop = true
-		default:
-			response.Error = "unknown clock action"
-		}
+		response.Error = "clock recovery is no longer required"
 	case "reset":
 		return c.requestReset(request, response)
 	case "retention-preview":
 		c.observe(false)
 		if c.guarded {
-			response.Error = "resolve the clock warning first"
+			response.Error = "retention unavailable while reading the system clock"
 			break
 		}
 		preview, err := storage.PreviewRetention(storage.Today())
@@ -690,7 +568,7 @@ func (c *daemonController) requestReset(request coreapi.Request, response coreap
 	delete(c.confirmations, key)
 	c.observe(false)
 	state := c.guard.State()
-	if state.Epoch != confirmation.epoch || request.Command == "reset" && state.Incident != nil || request.Command == "clock-resolve" && (state.Incident == nil || state.Incident.ID != request.IncidentID || state.Incident.Revision != request.Revision) {
+	if c.guarded || state.Epoch != confirmation.epoch {
 		response.Error = "clock changed after reset confirmation; review again"
 		return response
 	}
@@ -698,7 +576,6 @@ func (c *daemonController) requestReset(request coreapi.Request, response coreap
 		c.tracker.flushCurrentSession()
 		c.tracker.flushPendingSessions()
 	}
-	c.cancelNotification()
 	c.busy = true
 	operation := request.RequestID
 	response.OK = true
@@ -711,7 +588,7 @@ func (c *daemonController) requestReset(request coreapi.Request, response coreap
 	c.resetRequests[request.RequestID] = operation
 	go func() {
 		result, err := storage.ResetTrackingData(request.RequestID, true)
-		c.completed <- resetCompletion{operation: operation, result: result, err: err, request: request}
+		c.completed <- resetCompletion{operation: operation, result: result, err: err}
 	}()
 	return response
 }
@@ -734,20 +611,6 @@ func (c *daemonController) finishReset(completion resetCompletion) {
 	c.tracker.calendarErr = nil
 	c.tracker.mu.Unlock()
 	_ = coreapi.StopPomodoro()
-	if completion.request.Command == "clock-resolve" {
-		sample, err := system.ReadClockSample()
-		if err == nil {
-			err = c.guard.Accept(completion.request.IncidentID, completion.request.Revision, sample)
-		}
-		if err != nil {
-			c.enterGuard(ClockEvent{}, err)
-			response.Error = err.Error()
-		} else {
-			c.sample = sample
-			c.guarded = false
-			c.fault = ""
-		}
-	}
 	c.reminders.reset()
 	response.State = "completed"
 	response.Data, _ = json.Marshal(completion.result)

@@ -186,13 +186,13 @@ func (m *Model) handleSettingsKey(key string) (Model, tea.Cmd) {
 				m.addToast("A tracking data operation is already running", toastWarning)
 				return *m, nil
 			}
-			m.clockRequest = coreapi.Request{Command: "reset", RequestID: newClientID(), Generation: m.daemonGeneration}
+			m.resetRequest = coreapi.Request{Command: "reset", RequestID: newClientID(), Generation: m.daemonGeneration}
 			m.resetOffline = !m.daemonActive
 			if m.resetOffline {
 				m.modal = modal{Active: true, Title: "WIPE DATA", Required: "DELETE", Message: "Type DELETE to clear usage and timer. Settings are preserved. Requires exclusive access to the profile."}
 			} else {
 				m.operationPending = true
-				return *m, m.rpcCmd(m.clockRequest)
+				return *m, m.rpcCmd(m.resetRequest)
 			}
 		}
 	case "d":

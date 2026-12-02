@@ -80,7 +80,7 @@ func TestCalendarConversionFailureGuardsCollection(t *testing.T) {
 	if c.tracker.currentSession != nil {
 		t.Fatal("failed conversion started guessed-date interval")
 	}
-	if !c.checkCalendarFault() || !c.guarded || c.guard.State().Incident == nil {
+	if !c.checkCalendarFault() || !c.guarded || storage.TimeGuarded() {
 		t.Fatal("conversion failure did not guard collection")
 	}
 }

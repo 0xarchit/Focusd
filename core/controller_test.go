@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"focusd/coreapi"
 	"focusd/storage"
+	"focusd/system"
 	"net"
 	"testing"
 	"time"
@@ -28,31 +29,6 @@ func testController(t *testing.T) *daemonController {
 }
 func controllerCommand(command string) coreapi.Request {
 	return coreapi.Request{Version: coreapi.ProtocolVersion, Command: command, Token: "test-token", Generation: "test-generation", RequestID: "request-1"}
-}
-func TestControllerStatusIncludesGuardAndPauseWithoutMutation(t *testing.T) {
-	c := testController(t)
-	incident := &storage.ClockIncident{ID: "clock-1", Revision: 3, Reason: "rollback", Current: storage.ClockCheckpoint{WallUTC: time.Now()}}
-	state := storage.ClockState{Version: 1, Incident: incident, RetentionHold: true}
-	if err := storage.SaveClockState(state); err != nil {
-		t.Fatal(err)
-	}
-	c.guard, _ = NewClockGuard()
-	before, _ := storage.GetClockState()
-	response := c.handle(controllerCommand("clock-status"))
-	if !response.OK {
-		t.Fatal(response.Error)
-	}
-	var status daemonStatus
-	if err := json.Unmarshal(response.Data, &status); err != nil {
-		t.Fatal(err)
-	}
-	if status.Clock.Incident == nil || status.Clock.Incident.Revision != 3 {
-		t.Fatalf("missing guard: %s", response.Data)
-	}
-	after, _ := storage.GetClockState()
-	if after.Incident.Revision != before.Incident.Revision || after.Epoch != before.Epoch {
-		t.Fatal("status changed clock policy")
-	}
 }
 func TestControllerRejectsStaleDecisionAndResetConfirmation(t *testing.T) {
 	c := testController(t)
@@ -112,21 +88,23 @@ func TestControllerQueueIsBounded(t *testing.T) {
 	}
 }
 
-func TestControllerTransientClockFailureKeepsIncident(t *testing.T) {
+func TestControllerRecoversFromTransientClockFailure(t *testing.T) {
 	c := testController(t)
-	c.enterGuard(ClockEvent{}, fmt.Errorf("sample unavailable"))
-	if !c.guarded || c.guard.State().Incident == nil {
-		t.Fatal("clock failure did not create recoverable decision")
-	}
+	c.readClockSample = func() (system.ClockSample, error) { return system.ClockSample{}, fmt.Errorf("sample unavailable") }
 	c.observe(false)
-	if !c.guarded || c.guard.State().Incident == nil {
-		t.Fatal("next sample silently cleared clock failure")
+	if !c.guarded || storage.TimeGuarded() {
+		t.Fatal("sampling failure must fail the current tick without saving a warning")
+	}
+	c.readClockSample = system.ReadClockSample
+	c.observe(false)
+	if c.guarded || c.fault != "" {
+		t.Fatal("next healthy sample did not resume tracking")
 	}
 }
 
 func TestControllerTimerWritesRespectGuardAndBusyOperation(t *testing.T) {
 	c := testController(t)
-	c.enterGuard(ClockEvent{}, fmt.Errorf("invalid clock"))
+	c.readClockSample = func() (system.ClockSample, error) { return system.ClockSample{}, fmt.Errorf("invalid clock") }
 	request := controllerCommand("timer-start")
 	request.DurationMinutes = 25
 	if response := c.handle(request); response.OK {
@@ -143,7 +121,7 @@ func TestControllerTimerWritesRespectGuardAndBusyOperation(t *testing.T) {
 	}
 }
 
-func TestControllerCommittedResetReceiptIsReadBeforeNewIncident(t *testing.T) {
+func TestControllerCommittedResetReceiptIsAvailableDuringClockFault(t *testing.T) {
 	c := testController(t)
 	result := storage.ResetResult{Generation: 1, BackupPath: "verified-backup"}
 	encoded, _ := json.Marshal(result)
@@ -161,8 +139,8 @@ func TestControllerCommittedResetReceiptIsReadBeforeNewIncident(t *testing.T) {
 	if !response.OK || response.State != "completed" || c.busy {
 		t.Fatalf("committed retry was not reconciled: %+v", response)
 	}
-	if c.guard.State().Incident == nil {
-		t.Fatal("receipt lookup cleared a new incident")
+	if c.fault == "" {
+		t.Fatal("receipt lookup cleared a sampling fault")
 	}
 	request = controllerCommand("operation-status")
 	request.OperationID = "old-request"
@@ -187,29 +165,17 @@ func TestControllerNormalStopPreservesTimer(t *testing.T) {
 }
 
 func TestSubmittedStopRepliesBeforeCancellation(t *testing.T) {
-	for _, action := range []string{"stop", "off"} {
-		t.Run(action, func(t *testing.T) {
-			c := testController(t)
-			request := controllerCommand("stop")
-			if action == "off" {
-				c.enterGuard(ClockEvent{}, fmt.Errorf("clock warning"))
-				incident := c.guard.State().Incident
-				request.Command = "clock-resolve"
-				request.Action = "off"
-				request.IncidentID = incident.ID
-				request.Revision = incident.Revision
-			}
-			go func() { queued := <-c.requests; c.processRequest(queued) }()
-			response := c.tracker.SubmitRequest(request)
-			if !response.OK || response.Error != "" || response.RequestID != request.RequestID {
-				t.Fatalf("stop acknowledgement lost: %+v", response)
-			}
-			select {
-			case <-c.tracker.ctx.Done():
-			case <-time.After(time.Second):
-				t.Fatal("acknowledged stop did not stop controller")
-			}
-		})
+	c := testController(t)
+	request := controllerCommand("stop")
+	go func() { queued := <-c.requests; c.processRequest(queued) }()
+	response := c.tracker.SubmitRequest(request)
+	if !response.OK || response.Error != "" || response.RequestID != request.RequestID {
+		t.Fatalf("stop acknowledgement lost: %+v", response)
+	}
+	select {
+	case <-c.tracker.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("acknowledged stop did not stop controller")
 	}
 }
 

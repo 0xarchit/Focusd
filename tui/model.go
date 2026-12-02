@@ -106,11 +106,7 @@ type Model struct {
 	daemonGeneration          string
 	statusPending             bool
 	leaseRegistered           bool
-	clockState                storage.ClockState
-	clockPrompt               bool
-	clockSelection            int
-	clockError                string
-	clockRequest              coreapi.Request
+	resetRequest              coreapi.Request
 	operationID               string
 	operationPending          bool
 	resetOffline              bool
@@ -585,9 +581,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.status.Shutdown {
 				return m, tea.Quit
 			}
-			m.acceptClockStatus(msg.status.Clock)
-		} else if msg.offlineState != nil {
-			m.acceptClockStatus(*msg.offlineState)
 		}
 	case daemonRPCMsg:
 		cmds = append(cmds, m.handleRPCResult(msg))
@@ -633,11 +626,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statsBrowserOffset = min(m.statsBrowserOffset, max(0, len(m.stats.Browsers)-1))
 		m.refreshing = false
 	case tea.KeyMsg:
-		if m.clockPrompt {
-			next, cmd := m.handleClockKey(msg)
-			*m = next
-			return m, cmd
-		}
 		if m.splash {
 			if msg.String() == "ctrl+c" || msg.String() == "q" {
 				return m, tea.Quit
@@ -657,9 +645,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) contentHeight() int {
 	contentHeight := m.height - lipgloss.Height(m.renderHeader()) - lipgloss.Height(m.renderTabs()) - lipgloss.Height(m.renderFooter())
-	if m.clockState.Incident != nil {
-		contentHeight--
-	}
 	if contentHeight < 1 {
 		return 1
 	}
@@ -675,10 +660,6 @@ func (m Model) clampBodyBottom(y, height int) int {
 
 func (m Model) handleKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	key := msg.String()
-	if m.clockState.Incident != nil && key == "c" {
-		m.clockPrompt = true
-		return m, nil
-	}
 	if m.settingsEditor != "" {
 		return m.handleSettingsEditor(msg)
 	}
@@ -785,9 +766,9 @@ func (m Model) handleModalKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	case "enter":
 		if m.modal.Required == "" || m.modal.Input == m.modal.Required {
 			if m.modal.Title == "WIPE DATA" {
-				request := m.clockRequest
+				request := m.resetRequest
 				request.Confirm = true
-				m.clockRequest = request
+				m.resetRequest = request
 				m.modal = modal{}
 				m.operationPending = true
 				if m.resetOffline {
@@ -850,21 +831,12 @@ func (m *Model) View() string {
 		return ""
 	}
 	if m.width < 80 || m.height < 24 {
-		if m.clockPrompt {
-			return m.renderClockPrompt()
-		}
-		if m.clockState.Incident != nil {
-			return clipLines("Clock warning: tracking is paused. Press c to review.\nResize to 80×24 for all panels.", m.height, m.width)
-		}
 		return appStyle.Width(m.width).Height(m.height).Render(
 			lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center,
 				amberStyle.Render("⚠ Terminal too small. Resize to at least 80×24.")),
 		)
 	}
 	if m.splash {
-		if m.clockPrompt {
-			return m.renderClockPrompt()
-		}
 		return appStyle.Width(m.width).Height(m.height).Render(m.renderSplash())
 	}
 
@@ -876,9 +848,6 @@ func (m *Model) View() string {
 
 	header := m.renderHeader()
 	nav := m.renderTabs()
-	if m.clockState.Incident != nil {
-		nav += "\n" + fitLine(amberStyle.Render("Clock warning: tracking paused. [c] Review choices"), m.width)
-	}
 	footer := m.renderFooter()
 
 	contentHeight := m.contentHeight()
@@ -914,9 +883,6 @@ func (m *Model) View() string {
 	}
 	if m.settingsEditor != "" {
 		screen = m.overlay(screen, m.renderSettingsEditor())
-	}
-	if m.clockPrompt {
-		screen = m.overlay(screen, m.renderClockPrompt())
 	}
 	return appStyle.Width(originalWidth).Height(m.height).Render(screen)
 }
@@ -1239,9 +1205,6 @@ func (m Model) renderHelp() string {
 }
 
 func (m Model) handleMouse(msg tea.MouseMsg) (Model, tea.Cmd) {
-	if m.clockPrompt {
-		return m.handleClockMouse(msg)
-	}
 	if m.splash || m.showHelp || m.modal.Active || m.settingsEditor != "" {
 		return m, nil
 	}

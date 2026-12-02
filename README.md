@@ -58,15 +58,9 @@ Tab titles are matched against 74 hard-coded categories (91 pattern strings) in 
 ### Pomodoro timer
 The timer is persisted in SQLite so state survives across processes; an existing `pomodoro.json` is migrated. Default 25 minutes; configurable up to 1440 minutes. Completion uses a Windows notification.
 
-### Unexpected date/time changes
+### System date and time changes
 
-Focusd checks the clock at startup and while running. An unexpected change pauses tracking and freezes the timer. An open TUI shows the recovery choices; otherwise a Windows notification offers them. Dismissing the warning leaves tracking paused.
-
-- **Continue:** accept the current system time, keep history, and resume the timer's remaining duration.
-- **Reset and continue:** confirm a verified backup, clear usage and the timer, and keep preferences and limits.
-- **Turn off:** preserve history and stop the daemon and timer. Autostart remains configured.
-
-Continue leaves automatic cleanup on hold. Review the affected rows in Settings before resuming retention. Focusd never changes Windows time, and offline checks cannot prove that an otherwise plausible date is correct.
+Tracking resumes when the daemon starts after a reboot. When Focusd detects a clock jump while running, it closes the active interval at the last reliable sample and starts a new interval. A large date jump can hold automatic history cleanup. Review the affected rows in Settings before resuming cleanup.
 
 ### Break reminders
 When enabled, the daemon notifies after a configurable number of minutes of continuous use (default 60). The reminder can be snoozed for the global snooze duration (default 60 min).
@@ -168,7 +162,6 @@ The daemon publishes an ephemeral loopback endpoint in `%APPDATA%\focusd\ipc.end
 |---------|--------|
 | `stop` | Flush safe tracking state and exit; a running timer remains available for offline completion. |
 | `flush` | Persist completed and active intervals together without closing the current session or increasing its open count. |
-| `clock-resolve` | Apply a current, revision-bound Continue/reset/off decision. |
 | `reset` | Confirm a backup and reset through the single writer; return a durable operation receipt. |
 | `timer-start` / `timer-stop` | Serialize timer changes with tracking and reset. |
 

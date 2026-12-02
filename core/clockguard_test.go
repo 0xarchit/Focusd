@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"focusd/coreapi"
 	"focusd/storage"
 	"focusd/system"
 	"testing"
@@ -11,277 +12,101 @@ import (
 func testClockSample(at time.Time, seconds uint64, boot string) system.ClockSample {
 	return system.ClockSample{WallUTC: at, InterruptTicks: seconds * clockTicksPerSecond, UnbiasedTicks: seconds * clockTicksPerSecond, BootID: boot, ZoneKey: "Test"}
 }
-func testClockGuard(t *testing.T) (*ClockGuard, system.ClockSample) {
-	t.Helper()
+
+func TestClockStartupRebasesEvenWhenBootIdentityIsReused(t *testing.T) {
 	setupTestDB(t)
+	start := time.Date(2026, 12, 2, 11, 9, 9, 0, time.UTC)
 	guard, err := NewClockGuard()
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial := testClockSample(time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC), 1000, "boot")
-	event, err := guard.Observe(initial, true)
-	if err != nil || event.Incident != nil {
-		t.Fatalf("baseline = %+v, %v", event, err)
+	if _, err := guard.Observe(testClockSample(start, 600, "same-id"), true); err != nil {
+		t.Fatal(err)
 	}
-	return guard, initial
+	reopened, err := NewClockGuard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := start.Add(16*time.Minute + 34*time.Second)
+	event, err := reopened.Observe(testClockSample(now, 186, "same-id"), true)
+	if err != nil || event.Discontinuity || storage.TimeGuarded() || storage.RetentionHeld() {
+		t.Fatalf("normal restart = %+v, err=%v, state=%+v", event, err, reopened.State())
+	}
+	if got := reopened.State().Accepted; got == nil || !got.WallUTC.Equal(now) {
+		t.Fatalf("missing fresh baseline: %+v", got)
+	}
 }
-func TestClockGuardRejectsWallJumpWithoutElapsedJump(t *testing.T) {
+
+func TestClockJumpCutsIntervalAndHoldsCleanupWithoutPausing(t *testing.T) {
 	for _, jump := range []time.Duration{-time.Hour, time.Hour} {
 		t.Run(jump.String(), func(t *testing.T) {
-			guard, initial := testClockGuard(t)
-			changed := testClockSample(initial.WallUTC.Add(jump), 1001, "boot")
-			event, err := guard.Observe(changed, false)
-			if err != nil || !event.Created || event.Incident == nil || !event.LastSafe.Equal(initial.WallUTC) {
-				t.Fatalf("jump event=%+v err=%v", event, err)
+			c := testController(t)
+			start := time.Date(2026, 12, 2, 11, 0, 0, 0, time.UTC)
+			initial := testClockSample(start.Add(time.Minute), 600, "boot")
+			c.readClockSample = func() (system.ClockSample, error) { return initial, nil }
+			c.observe(true)
+			c.tracker.currentSession = &activeSession{SessionID: "session", SliceID: "slice", AppName: "App", ExeName: "app.exe", StartTime: start, Date: "2026-12-02", calendar: locationCalendar(time.UTC), SiteKnown: true}
+			next := testClockSample(initial.WallUTC.Add(jump), 601, "boot")
+			c.readClockSample = func() (system.ClockSample, error) { return next, nil }
+			c.observe(false)
+			if c.guarded || storage.TimeGuarded() || !storage.RetentionHeld() || c.tracker.currentSession != nil {
+				t.Fatalf("clock jump blocked tracking or kept the old interval: %+v", c.guard.State())
 			}
-			if !storage.TimeGuarded() || !storage.RetentionHeld() {
-				t.Fatal("jump did not guard persisted state")
+			sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
+			if err != nil || len(sessions) != 1 || sessions[0].DurationSecs != 60 {
+				t.Fatalf("incorrect tracked time across jump: %+v, %v", sessions, err)
 			}
-		})
-	}
-}
-func TestClockGuardChecksStopStartWithinSameBoot(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	stopped := testClockSample(initial.WallUTC.Add(time.Minute), 1060, "boot")
-	if _, err := guard.Observe(stopped, false); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := NewClockGuard()
-	if err != nil {
-		t.Fatal(err)
-	}
-	changed := testClockSample(stopped.WallUTC.Add(-time.Hour), 1120, "boot")
-	event, err := reopened.Observe(changed, true)
-	if err != nil || event.Incident == nil {
-		t.Fatalf("restart event=%+v err=%v", event, err)
-	}
-}
-func TestClockGuardOrdinarySleepAndDSTStayHealthy(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	resumed := testClockSample(initial.WallUTC.Add(3*time.Hour), 11800, "boot")
-	resumed.UnbiasedTicks = 1001 * clockTicksPerSecond
-	resumed.OffsetSeconds = 3600
-	event, err := guard.Observe(resumed, false)
-	if err != nil || event.Incident != nil || !event.Slept || event.ZoneChanged {
-		t.Fatalf("sleep/DST=%+v err=%v", event, err)
-	}
-}
-func TestClockGuardUnknownBootRollbackAndLongGap(t *testing.T) {
-	for _, delta := range []time.Duration{-3 * time.Minute, 31 * 24 * time.Hour} {
-		t.Run(delta.String(), func(t *testing.T) {
-			_, initial := testClockGuard(t)
-			guard, err := NewClockGuard()
-			if err != nil {
-				t.Fatal(err)
-			}
-			changed := testClockSample(initial.WallUTC.Add(delta), 20, "new-boot")
-			event, err := guard.Observe(changed, true)
-			if err != nil || event.Incident == nil {
-				t.Fatalf("unknown boot=%+v err=%v", event, err)
+			event, err := c.guard.Observe(testClockSample(next.WallUTC.Add(time.Second), 602, "boot"), false)
+			if err != nil || event.Discontinuity {
+				t.Fatalf("new baseline did not settle: %+v, %v", event, err)
 			}
 		})
 	}
 }
-func TestClockGuardSmallCorrectionsAccumulateAgainstAnchor(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	first := testClockSample(initial.WallUTC.Add(80*time.Second), 1001, "boot")
-	if event, err := guard.Observe(first, false); err != nil || event.Incident != nil {
-		t.Fatalf("small correction=%+v %v", event, err)
-	}
-	second := testClockSample(initial.WallUTC.Add(160*time.Second), 1002, "boot")
-	if event, err := guard.Observe(second, false); err != nil || event.Incident == nil {
-		t.Fatalf("cumulative drift=%+v %v", event, err)
-	}
-}
-func TestClockGuardAcceptPreservesHoldAndReanchorsBackwardTime(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	changed := testClockSample(initial.WallUTC.Add(-time.Hour), 1001, "boot")
-	event, err := guard.Observe(changed, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := guard.Accept(event.Incident.ID, event.Incident.Revision, changed); err != nil {
-		t.Fatal(err)
-	}
-	if storage.TimeGuarded() || !storage.RetentionHeld() {
-		t.Fatal("accept should clear incident and retain cleanup hold")
-	}
-	next := testClockSample(changed.WallUTC.Add(time.Second), 1002, "boot")
-	if event, err := guard.Observe(next, false); err != nil || event.Incident != nil {
-		t.Fatalf("accepted rollback repeated=%+v %v", event, err)
-	}
-	if err := guard.SetRetentionHold(false); err != nil {
-		t.Fatal(err)
-	}
-	if storage.RetentionHeld() {
-		t.Fatal("explicit cleanup release did not clear hold")
-	}
-}
-func TestClockGuardPendingRestartDoesNotChangeRevisionForNormalTime(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	changed := testClockSample(initial.WallUTC.Add(time.Hour), 1001, "boot")
-	event, err := guard.Observe(changed, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := NewClockGuard()
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := testClockSample(changed.WallUTC.Add(10*time.Second), 1011, "boot")
-	current, err := reopened.Observe(now, true)
-	if err != nil || current.Changed || current.Incident.Revision != event.Incident.Revision {
-		t.Fatalf("pending restart=%+v %v", current, err)
-	}
-}
-func TestClockGuardRejectsStaleChoiceAndChangedConfirmation(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	changed := testClockSample(initial.WallUTC.Add(time.Hour), 1001, "boot")
-	event, err := guard.Observe(changed, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := guard.Accept("other", event.Incident.Revision, changed); err == nil {
-		t.Fatal("accepted stale incident")
-	}
-	again := testClockSample(changed.WallUTC.Add(time.Hour), 1002, "boot")
-	if err := guard.Accept(event.Incident.ID, event.Incident.Revision, again); err == nil {
-		t.Fatal("accepted changed clock")
-	}
-	if got := guard.State().Incident.Revision; got != 2 {
-		t.Fatalf("revision=%d want 2", got)
-	}
-}
-func TestClockGuardMalformedCheckpointCreatesWarning(t *testing.T) {
+
+func TestLegacyClockWarningResumesFrozenTimerAndKeepsHistoryHold(t *testing.T) {
 	setupTestDB(t)
-	if err := storage.SetConfig("clock_state", "corrupt"); err != nil {
+	now := time.Date(2026, 12, 2, 11, 25, 43, 0, time.UTC)
+	prior := checkpoint(testClockSample(now.Add(-time.Hour), 600, "boot"))
+	incident := &storage.ClockIncident{ID: "old", Revision: 1, LastSafe: prior.WallUTC, Current: prior}
+	if err := storage.SaveClockState(storage.ClockState{Incident: incident, Accepted: &prior, RetentionHold: true, Epoch: 2}); err != nil {
+		t.Fatal(err)
+	}
+	old := now.AddDate(0, 0, -30)
+	if err := storage.InsertSessionWithDaily(&storage.Session{AppName: "App", ExeName: "app.exe", StartTime: old, EndTime: old.Add(time.Minute), DurationSecs: 60, Date: old.Format("2006-01-02")}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	remaining := int64(7 * time.Minute)
+	if err := coreapi.SavePomodoroState(&coreapi.PomodoroState{Active: true, Frozen: true, RemainingNS: &remaining, Duration: 25, StartTime: prior.WallUTC}); err != nil {
 		t.Fatal(err)
 	}
 	guard, err := NewClockGuard()
 	if err != nil {
 		t.Fatal(err)
 	}
-	event, err := guard.Observe(testClockSample(time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC), 1000, "boot"), true)
-	if err != nil || event.Incident == nil {
-		t.Fatalf("corrupt state=%+v %v", event, err)
-	}
-}
-
-func TestClockGuardToleranceBoundaryAndNewBootNormalGap(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	boundary := testClockSample(initial.WallUTC.Add(121*time.Second), 1001, "boot")
-	if event, err := guard.Observe(boundary, false); err != nil || event.Incident != nil {
-		t.Fatalf("exact tolerance boundary=%+v %v", event, err)
-	}
-	if err := guard.Persist(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := NewClockGuard()
-	if err != nil {
-		t.Fatal(err)
-	}
-	nextBoot := testClockSample(boundary.WallUTC.Add(24*time.Hour), 10, "new-boot")
-	if event, err := reopened.Observe(nextBoot, true); err != nil || event.Incident != nil {
-		t.Fatalf("normal new boot=%+v %v", event, err)
-	}
-}
-
-func TestClockGuardExplicitImplausibleDateDoesNotRepeat(t *testing.T) {
-	setupTestDB(t)
-	guard, err := NewClockGuard()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sample := testClockSample(time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC), 1000, "boot")
-	event, err := guard.Observe(sample, true)
-	if err != nil || event.Incident == nil {
-		t.Fatalf("implausible date=%+v %v", event, err)
-	}
-	if err := guard.Accept(event.Incident.ID, event.Incident.Revision, sample); err != nil {
-		t.Fatal(err)
-	}
-	sample.WallUTC = sample.WallUTC.Add(time.Second)
-	sample.InterruptTicks += clockTicksPerSecond
-	sample.UnbiasedTicks += clockTicksPerSecond
-	if event, err := guard.Observe(sample, false); err != nil || event.Incident != nil {
-		t.Fatalf("accepted date repeated=%+v %v", event, err)
-	}
-}
-
-func TestClockGuardFaultNeedsExplicitAcceptance(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	if err := guard.ReportFault(initial.WallUTC, "elapsed clock unavailable"); err != nil {
-		t.Fatal(err)
-	}
-	incident := guard.State().Incident
-	if incident == nil || !storage.TimeGuarded() || !storage.RetentionHeld() {
-		t.Fatal("sampling fault did not persist a guarded state")
-	}
-	next := testClockSample(initial.WallUTC.Add(time.Second), 1001, "boot")
-	event, err := guard.Observe(next, false)
-	if err != nil || event.Incident == nil || event.Incident.ID != incident.ID {
-		t.Fatalf("healthy observation cleared the fault: %+v %v", event, err)
-	}
-	if err := guard.ReportFault(initial.WallUTC, "another sampling failure"); err != nil {
-		t.Fatal(err)
-	}
-	if got := guard.State().Incident; got.ID != incident.ID || got.Revision != incident.Revision {
-		t.Fatal("repeated sampling fault invalidated the pending choice")
-	}
-	if err := guard.Accept(incident.ID, incident.Revision, next); err != nil {
-		t.Fatal(err)
-	}
-	if storage.TimeGuarded() {
-		t.Fatal("explicit acceptance did not clear fault")
-	}
-}
-
-func TestClockGuardFailedIncidentSaveRetainsMemoryGuard(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	writeErr := errors.New("checkpoint write unavailable")
-	guard.saveState = func(storage.ClockState) error { return writeErr }
-	changed := testClockSample(initial.WallUTC.Add(time.Hour), 1001, "boot")
-	if _, err := guard.Observe(changed, false); !errors.Is(err, writeErr) {
-		t.Fatalf("write failure=%v", err)
-	}
-	incident := guard.State().Incident
-	if incident == nil || !incident.LastSafe.Equal(initial.WallUTC) || !incident.Current.WallUTC.Equal(changed.WallUTC) {
-		t.Fatalf("failed save lost detected incident: %+v", incident)
-	}
-	if err := guard.ReportFault(initial.WallUTC, writeErr.Error()); !errors.Is(err, writeErr) {
-		t.Fatalf("fault write failure=%v", err)
-	}
-	if got := guard.State().Incident; got.ID != incident.ID || got.Revision != incident.Revision {
-		t.Fatal("fault fallback lost the original incident")
+	saveErr := errors.New("checkpoint unavailable")
+	guard.saveState = func(storage.ClockState) error { return saveErr }
+	sample := testClockSample(now, 186, "boot")
+	if _, err := guard.Observe(sample, true); !errors.Is(err, saveErr) || !storage.TimeGuarded() {
+		t.Fatalf("failed migration discarded legacy state: %v", err)
 	}
 	guard.saveState = nil
-	next := testClockSample(changed.WallUTC.Add(time.Second), 1002, "boot")
-	if event, err := guard.Observe(next, false); err != nil || event.Incident == nil {
-		t.Fatalf("write recovery silently accepted time: %+v %v", event, err)
+	if _, err := guard.Observe(sample, false); err != nil {
+		t.Fatal(err)
 	}
-	if got := guard.State().Incident; got.Revision != incident.Revision {
-		t.Fatal("retried incident write was mistaken for another time change")
+	if storage.TimeGuarded() || !storage.RetentionHeld() || guard.State().Epoch != 3 {
+		t.Fatalf("unexpected migrated clock state: %+v", guard.State())
 	}
-	if !storage.TimeGuarded() {
-		t.Fatal("recovered storage did not persist the pending incident")
+	storage.EnforceRetention()
+	sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
+	if err != nil || len(sessions) != 1 || !storage.IsPaused() {
+		t.Fatalf("migration changed history or manual pause: %+v, %v", sessions, err)
 	}
-}
-
-func TestClockGuardFaultSaveFailureRetainsMemoryGuard(t *testing.T) {
-	guard, initial := testClockGuard(t)
-	guard.saveState = func(storage.ClockState) error { return errors.New("disk unavailable") }
-	if err := guard.ReportFault(initial.WallUTC, "clock unavailable"); err == nil {
-		t.Fatal("fault save failure was not reported")
-	}
-	if guard.State().Incident == nil {
-		t.Fatal("fault save failure left the daemon unguarded")
-	}
-	guard.saveState = nil
-	next := testClockSample(initial.WallUTC.Add(time.Second), 1001, "boot")
-	if event, err := guard.Observe(next, false); err != nil || event.Incident == nil {
-		t.Fatalf("recovered storage cleared incident: %+v %v", event, err)
-	}
-	if !storage.TimeGuarded() {
-		t.Fatal("recovered storage did not retry the pending fault write")
+	timer := coreapi.LoadPomodoroStateFresh()
+	if !timer.Active || timer.Frozen || !timer.StartTime.Equal(now) || timer.RemainingNS == nil || *timer.RemainingNS != remaining {
+		t.Fatalf("legacy timer was not resumed with its remaining duration: %+v", timer)
 	}
 }

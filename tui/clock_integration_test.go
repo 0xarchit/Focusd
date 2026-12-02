@@ -1,96 +1,27 @@
 package tui
 
 import (
-	"encoding/json"
 	"errors"
 	"focusd/coreapi"
-	"focusd/storage"
 	tea "github.com/charmbracelet/bubbletea"
 	"strings"
 	"testing"
 	"time"
 )
 
-func incidentState(revision int64) storage.ClockState {
-	return storage.ClockState{Incident: &storage.ClockIncident{ID: "incident", Revision: revision, Reason: "clock moved backward", LastSafe: time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC), Current: storage.ClockCheckpoint{WallUTC: time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)}}}
-}
-func TestClockPromptPreservesDraftAcrossSplashHelpAndSmallTerminal(t *testing.T) {
-	m := Model{width: 60, height: 12, splash: true, showHelp: true, activeTab: tabLimits, limitForm: limitForm{Visible: true, App: "编辑器.exe"}}
-	m.acceptClockStatus(incidentState(1))
-	view := m.View()
-	if !strings.Contains(view, "CLOCK WARNING") || !strings.Contains(view, "Continue") || !strings.Contains(view, "Reset") || !strings.Contains(view, "Off") {
-		t.Fatalf("choices missing: %s", view)
-	}
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	got := updated.(*Model)
-	if got.clockPrompt || got.limitForm.App != "编辑器.exe" || !got.showHelp || !got.splash {
-		t.Fatalf("dismiss changed existing state: %+v", got.limitForm)
-	}
-	if !strings.Contains(got.View(), "tracking is paused") {
-		t.Fatal("dismiss removed paused banner")
-	}
-	reopened, _ := got.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
-	if !reopened.clockPrompt {
-		t.Fatal("warning could not reopen over help")
-	}
-}
-func TestClockResetRequiresSecondConfirmationAndReusesUncertainRequest(t *testing.T) {
-	m := Model{daemonActive: true, daemonGeneration: "generation", clientID: strings.Repeat("a", 32)}
-	m.acceptClockStatus(incidentState(2))
-	m.callIPC = func(request coreapi.Request) (coreapi.Response, error) {
-		if request.Confirm {
-			return coreapi.Response{}, errors.New("reply lost")
-		}
-		return coreapi.Response{OK: true, State: "confirmation-required", Data: json.RawMessage(`{"confirm_token":"token"}`)}, nil
-	}
-	m, cmd := m.handleClockKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
-	if cmd == nil || m.clockRequest.Confirm {
-		t.Fatal("reset skipped initial confirmation")
-	}
-	message := cmd().(daemonRPCMsg)
-	m.handleRPCResult(message)
-	if m.clockRequest.ConfirmToken != "token" || m.clockRequest.Confirm {
-		t.Fatal("reset confirmation state missing")
-	}
-	m, cmd = m.handleClockKey(tea.KeyMsg{Type: tea.KeyEnter})
-	requestID := m.clockRequest.RequestID
-	if !m.clockRequest.Confirm || m.clockRequest.IncidentID != "incident" || m.clockRequest.Revision != 2 {
-		t.Fatal("confirmed reset lost incident binding")
-	}
-	m.handleRPCResult(cmd().(daemonRPCMsg))
-	m, cmd = m.handleClockKey(tea.KeyMsg{Type: tea.KeyEnter})
-	if cmd == nil || m.clockRequest.RequestID != requestID {
-		t.Fatal("uncertain reset retry changed request ID")
-	}
-}
-func TestNewClockRevisionInvalidatesUnsentConfirmation(t *testing.T) {
-	m := Model{clockRequest: coreapi.Request{Command: "clock-resolve", RequestID: "old", ConfirmToken: "old"}}
-	m.clockState = incidentState(1)
-	m.acceptClockStatus(incidentState(2))
-	if !m.clockPrompt || m.clockRequest.RequestID != "" || m.clockState.Incident.Revision != 2 {
-		t.Fatal("stale clock decision retained")
-	}
-}
-
-func TestLateResetConfirmationCannotReplaceNewClockRevision(t *testing.T) {
-	m := Model{clockState: incidentState(3)}
-	m.handleRPCResult(daemonRPCMsg{request: coreapi.Request{Command: "clock-resolve", Action: "reset", IncidentID: "incident", Revision: 2}, response: coreapi.Response{State: "confirmation-required", Data: json.RawMessage(`{"confirm_token":"stale"}`)}})
-	if m.clockRequest.ConfirmToken != "" {
-		t.Fatal("stale reset confirmation was accepted")
-	}
-}
-func TestHealthyStatusPreservesOrdinaryResetConfirmation(t *testing.T) {
-	m := Model{clockRequest: coreapi.Request{Command: "reset", RequestID: "reset-id", ConfirmToken: "token"}, modal: modal{Active: true, Title: "WIPE DATA"}}
-	m.acceptClockStatus(storage.ClockState{})
-	if m.clockRequest.RequestID != "reset-id" || m.clockRequest.ConfirmToken != "token" {
-		t.Fatal("healthy polling erased wipe confirmation")
-	}
-}
 func TestOperationFailureStopsPolling(t *testing.T) {
 	m := Model{operationID: "operation", operationPending: true}
 	m.handleRPCResult(daemonRPCMsg{request: coreapi.Request{Command: "operation-status"}, response: coreapi.Response{State: "failed", Error: "backup failed"}, err: errors.New("backup failed")})
 	if m.operationID != "" || m.operationPending {
 		t.Fatal("failed operation remains pending")
+	}
+}
+
+func TestDaemonStatusPreservesResetConfirmation(t *testing.T) {
+	m := &Model{resetRequest: coreapi.Request{Command: "reset", RequestID: "reset-id", ConfirmToken: "token"}, modal: modal{Active: true, Title: "WIPE DATA"}}
+	m.Update(daemonStatusMsg{response: coreapi.Response{OK: true}})
+	if !m.modal.Active || m.resetRequest.RequestID != "reset-id" || m.resetRequest.ConfirmToken != "token" {
+		t.Fatal("status update discarded the manual reset confirmation")
 	}
 }
 func TestExportUsesSelectedRangeAndSettingsExportsAllHistory(t *testing.T) {
