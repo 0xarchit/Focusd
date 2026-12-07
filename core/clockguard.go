@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 const ClockChangeTolerance = 120 * time.Second
 const ClockUnknownBootGap = 30 * 24 * time.Hour
 const clockTicksPerSecond = uint64(10000000)
+const clockCheckpointTicks = 30 * clockTicksPerSecond
 
 type ClockEvent struct {
 	Discontinuity bool
@@ -25,12 +27,13 @@ type ClockEvent struct {
 	LastSafe      time.Time
 }
 type ClockGuard struct {
-	mu             sync.Mutex
-	state          storage.ClockState
-	last           *storage.ClockCheckpoint
-	malformed      bool
-	lastSavedTicks uint64
-	saveState      func(storage.ClockState) error
+	mu                    sync.Mutex
+	state                 storage.ClockState
+	last                  *storage.ClockCheckpoint
+	malformed             bool
+	checkpointPending     bool
+	lastCheckpointAttempt uint64
+	saveState             func(storage.ClockState) error
 }
 
 func NewClockGuard() (*ClockGuard, error) {
@@ -67,6 +70,13 @@ func (g *ClockGuard) State() storage.ClockState {
 	defer g.mu.Unlock()
 	return cloneClockState(g.state)
 }
+
+func (g *ClockGuard) hasPendingCheckpoint() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.checkpointPending
+}
+
 func sameBoot(a, b storage.ClockCheckpoint) bool { return a.BootID != "" && a.BootID == b.BootID }
 func elapsedSeconds(a, b uint64) (float64, bool) {
 	if b < a {
@@ -88,16 +98,14 @@ func randomClockID() (string, error) {
 	}
 	return hex.EncodeToString(id[:]), nil
 }
-func (g *ClockGuard) save(state storage.ClockState) error {
+func (g *ClockGuard) save() error {
 	write := g.saveState
 	if write == nil {
 		write = storage.SaveClockState
 	}
-	if err := write(state); err != nil {
-		return err
-	}
-	g.state = state
-	return nil
+	err := write(cloneClockState(g.state))
+	g.checkpointPending = err != nil
+	return err
 }
 
 func (g *ClockGuard) Observe(sample system.ClockSample, startup bool) (ClockEvent, error) {
@@ -152,17 +160,18 @@ func (g *ClockGuard) Observe(sample system.ClockSample, startup bool) (ClockEven
 		anchor := current
 		state.Anchor = &anchor
 	}
-	if newBaseline || event.Discontinuity || legacyWarning || state.Epoch != g.state.Epoch ||
-		current.InterruptTicks < g.lastSavedTicks || current.InterruptTicks-g.lastSavedTicks >= 30*clockTicksPerSecond {
-		if err := g.save(state); err != nil {
-			return event, err
-		}
-		g.lastSavedTicks = current.InterruptTicks
-	} else {
-		g.state = state
-	}
+	policyChanged := newBaseline || event.Discontinuity || legacyWarning || state.Epoch != g.state.Epoch
+	checkpointDue := current.InterruptTicks < g.lastCheckpointAttempt ||
+		current.InterruptTicks-g.lastCheckpointAttempt >= clockCheckpointTicks
+	g.state = state
 	g.malformed = false
 	g.last = &current
+	if checkpointDue || (policyChanged && !g.checkpointPending) {
+		g.lastCheckpointAttempt = current.InterruptTicks
+		if err := g.save(); err != nil {
+			log.Printf("WARN: save clock checkpoint: %v", err)
+		}
+	}
 	return event, nil
 }
 
@@ -173,5 +182,5 @@ func (g *ClockGuard) Persist() error {
 	if g.malformed {
 		return nil
 	}
-	return g.save(cloneClockState(g.state))
+	return g.save()
 }

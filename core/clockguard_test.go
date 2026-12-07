@@ -90,14 +90,15 @@ func TestLegacyClockWarningResumesFrozenTimerAndKeepsHistoryHold(t *testing.T) {
 	saveErr := errors.New("checkpoint unavailable")
 	guard.saveState = func(storage.ClockState) error { return saveErr }
 	sample := testClockSample(now, 186, "boot")
-	if _, err := guard.Observe(sample, true); !errors.Is(err, saveErr) || !storage.TimeGuarded() {
+	if _, err := guard.Observe(sample, true); err != nil || !guard.hasPendingCheckpoint() || !storage.TimeGuarded() {
 		t.Fatalf("failed migration discarded legacy state: %v", err)
 	}
 	guard.saveState = nil
-	if _, err := guard.Observe(sample, false); err != nil {
+	next := testClockSample(now.Add(30*time.Second), 216, "boot")
+	if _, err := guard.Observe(next, false); err != nil {
 		t.Fatal(err)
 	}
-	if storage.TimeGuarded() || !storage.RetentionHeld() || guard.State().Epoch != 3 {
+	if guard.hasPendingCheckpoint() || storage.TimeGuarded() || !storage.RetentionHeld() || guard.State().Epoch != 3 {
 		t.Fatalf("unexpected migrated clock state: %+v", guard.State())
 	}
 	storage.EnforceRetention()

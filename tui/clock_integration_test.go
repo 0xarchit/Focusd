@@ -24,6 +24,39 @@ func TestDaemonStatusPreservesResetConfirmation(t *testing.T) {
 		t.Fatal("status update discarded the manual reset confirmation")
 	}
 }
+
+func TestDaemonStatusShowsTrackingHealth(test *testing.T) {
+	model := &Model{width: 80}
+	cases := []struct {
+		name       string
+		data       string
+		requestErr error
+		label      string
+		reachable  bool
+	}{
+		{name: "healthy", data: "{}", label: "RUNNING", reachable: true},
+		{name: "failure", data: "{\"error\":\"save tracked activity: disk full\"}", label: "TRACKING UNAVAILABLE: save tracked activity: disk full", reachable: true},
+		{name: "paused", data: "{\"manual_paused\":true}", label: "TRACKING PAUSED", reachable: true},
+		{name: "recovered", data: "{}", label: "RUNNING", reachable: true},
+		{name: "offline", requestErr: errors.New("daemon unreachable"), label: "STOPPED"},
+	}
+	for _, scenario := range cases {
+		test.Run(scenario.name, func(test *testing.T) {
+			model.callIPC = func(coreapi.Request) (coreapi.Response, error) {
+				return coreapi.Response{OK: scenario.requestErr == nil, Data: []byte(scenario.data)}, scenario.requestErr
+			}
+			model.Update(model.daemonStatusCmd()())
+			header := model.renderHeader()
+			if !strings.Contains(header, scenario.label) || model.daemonActive != scenario.reachable {
+				test.Fatalf("unexpected reachability or header: %t, %q", model.daemonActive, header)
+			}
+			if !strings.HasPrefix(scenario.label, "TRACKING") && strings.Contains(header, "TRACKING") {
+				test.Fatalf("header contains a stale tracking state: %q", header)
+			}
+		})
+	}
+}
+
 func TestExportUsesSelectedRangeAndSettingsExportsAllHistory(t *testing.T) {
 	m := Model{statsRange: 3, statsCustomFrom: "2024-01-01", statsCustomTo: "2024-12-31", settingsExportSelected: 1}
 	var captured coreapi.ExportOptions

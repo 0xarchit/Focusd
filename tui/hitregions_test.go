@@ -141,6 +141,18 @@ func TestTabHitRegionsMatchTheFrame(t *testing.T) {
 	}
 }
 
+func TestTabHitRegionsWithTrackingWarning(test *testing.T) {
+	model, _ := renderFrame(test, tabDashboard)
+	model.daemonActive = true
+	model.daemonStatus.Error = "database busy"
+	lines := strings.Split(model.View(), "\n")
+	row, column := labelPos(lines, "[2] STATS")
+	region := regionByID(model, "tab-1")
+	if row < 0 || region == nil || row < region.Y1 || row >= region.Y2 || column != region.X1 {
+		test.Fatalf("stats tab at row %d, column %d does not match the hit region %+v", row, column, region)
+	}
+}
+
 func TestFocusHitRegionsMatchTheFrame(t *testing.T) {
 	m, lines := renderFrame(t, tabFocus)
 	for i, label := range []string{"[ ▶ START ]", "[ ■ STOP ]", "[ ⟳ RESET ]"} {

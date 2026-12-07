@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"focusd/coreapi"
 	"focusd/storage"
 	"focusd/system"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -99,6 +101,99 @@ func TestControllerRecoversFromTransientClockFailure(t *testing.T) {
 	c.observe(false)
 	if c.guarded || c.fault != "" {
 		t.Fatal("next healthy sample did not resume tracking")
+	}
+}
+
+func TestControllerTracksWhileClockCheckpointWriteFails(test *testing.T) {
+	controller := testController(test)
+	start := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	before := testClockSample(start, 600, "boot")
+	sample := before
+	controller.readClockSample = func() (system.ClockSample, error) { return sample, nil }
+	controller.observe(true)
+	oldStart := start.AddDate(0, 0, -400)
+	old := &storage.Session{AppName: "Old", ExeName: "old.exe", StartTime: oldStart, EndTime: oldStart.Add(time.Minute), DurationSecs: 60, Date: dateStr(oldStart)}
+	if err := storage.InsertSessionWithDaily(old, ""); err != nil {
+		test.Fatal(err)
+	}
+	previewResponse := controller.handle(controllerCommand("retention-preview"))
+	if !previewResponse.OK {
+		test.Fatal(previewResponse.Error)
+	}
+	confirm := controllerCommand("retention-confirm")
+	confirm.ConfirmToken = controller.retention.Token
+
+	started := start.Add(5 * time.Second)
+	active := &activeSession{SessionID: "current", SliceID: sliceID("current", started), AppName: "App", ExeName: "app.exe", Date: dateStr(started), StartTime: started, SiteKnown: true}
+	controller.tracker.currentSession = active
+	attempts := 0
+	controller.guard.saveState = func(state storage.ClockState) error {
+		attempts++
+		return errors.New("clock checkpoint write failed")
+	}
+	sample = testClockSample(start.Add(30*time.Second), 630, "boot")
+	controller.observe(false)
+	if controller.guarded || controller.fault != "" || controller.tracker.currentSession != active || !controller.guard.hasPendingCheckpoint() {
+		test.Fatal("a failed clock checkpoint must keep the active session and only defer cleanup")
+	}
+	controller.enforceRetention()
+	if exists, err := storage.SessionExists(old); err != nil || !exists {
+		test.Fatalf("automatic cleanup ran with an unsaved clock checkpoint: exists=%t, err=%v", exists, err)
+	}
+	for _, request := range []coreapi.Request{controllerCommand("retention-preview"), confirm} {
+		if response := controller.handle(request); response.OK || !strings.Contains(response.Error, "saving the clock checkpoint") {
+			test.Fatalf("%s should reject the uncheckpointed state: %+v", request.Command, response)
+		}
+	}
+
+	sample = testClockSample(start.Add(31*time.Second), 631, "boot")
+	if response := controller.handle(controllerCommand("flush")); !response.OK {
+		test.Fatal(response.Error)
+	}
+	if saved, err := storage.GetActiveSession(); err != nil || saved == nil || saved.SessionID != active.SessionID {
+		test.Fatalf("active session was not checkpointed: %+v, %v", saved, err)
+	}
+	state, err := storage.GetClockState()
+	if err != nil || state.Accepted == nil || !state.Accepted.WallUTC.Equal(before.WallUTC) || attempts != 1 {
+		test.Fatalf("unexpected persisted checkpoint or retry before the deadline: %+v, attempts=%d, err=%v", state.Accepted, attempts, err)
+	}
+	if accepted := controller.guard.State().Accepted; accepted == nil || !accepted.WallUTC.Equal(sample.WallUTC) {
+		test.Fatalf("latest valid sample was not accepted: %+v", accepted)
+	}
+	controller.guard.saveState = nil
+	sample = testClockSample(start.Add(time.Minute), 660, "boot")
+	controller.observe(false)
+	state, err = storage.GetClockState()
+	if err != nil || state.Accepted == nil || !state.Accepted.WallUTC.Equal(sample.WallUTC) || controller.guard.hasPendingCheckpoint() {
+		test.Fatalf("checkpoint did not recover: %+v, %v", state.Accepted, err)
+	}
+	controller.enforceRetention()
+	if exists, err := storage.SessionExists(old); err != nil || exists {
+		test.Fatalf("automatic cleanup did not resume: exists=%t, err=%v", exists, err)
+	}
+}
+
+func TestControllerReportsSessionWriteFailureUntilRecovery(test *testing.T) {
+	controller := testController(test)
+	now := time.Now().Truncate(time.Second)
+	controller.tracker.pendingSessions = []*storage.Session{
+		{AppName: "App", ExeName: "app.exe", StartTime: now, EndTime: now.Add(time.Second), DurationSecs: 1, Date: dateStr(now)},
+	}
+	controller.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error {
+		return errors.New("session write failed")
+	}
+	controller.tracker.flushPendingSessions()
+	response := controller.handle(controllerCommand("status"))
+	var status daemonStatus
+	if err := json.Unmarshal(response.Data, &status); err != nil || !response.OK || !strings.Contains(status.Error, "session write failed") || controller.guarded {
+		test.Fatalf("tracking write failure missing from status: %+v, %+v, %v", response, status, err)
+	}
+	controller.tracker.writeCheckpoint = nil
+	controller.tracker.flushPendingSessions()
+	response = controller.handle(controllerCommand("status"))
+	status = daemonStatus{}
+	if err := json.Unmarshal(response.Data, &status); err != nil || !response.OK || status.Error != "" {
+		test.Fatalf("tracking error did not clear after recovery: %+v, %+v, %v", response, status, err)
 	}
 }
 

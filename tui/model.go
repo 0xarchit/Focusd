@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -65,7 +66,6 @@ type statsLoadedMsg tuiData
 type secondTickMsg time.Time
 type splashDoneMsg struct{}
 type flushDoneMsg struct{}
-type statusMsg bool
 type daemonStopMsg bool
 type toastKind int
 
@@ -104,6 +104,7 @@ type modal struct {
 type Model struct {
 	clientID                  string
 	daemonGeneration          string
+	daemonStatus              daemonStatus
 	statusPending             bool
 	leaseRegistered           bool
 	resetRequest              coreapi.Request
@@ -229,13 +230,6 @@ func flushCmd() tea.Cmd {
 // pointer receiver, otherwise the updated timestamp is discarded on the copy.
 func (m *Model) dueForRefreshForTest(now time.Time) bool {
 	return m.dueForRefresh(now)
-}
-
-func checkDaemon() tea.Cmd {
-	return func() tea.Msg {
-		response, err := coreapi.Call(coreapi.Request{Command: "status"})
-		return statusMsg(err == nil && response.OK)
-	}
 }
 
 // stopDaemonCmd stops the daemon without blocking the render loop: the IPC
@@ -568,19 +562,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, loadDashboard(), loadStats(m.statsRange, m.statsCustomFrom, m.statsCustomTo))
 			}
 		}
-	case statusMsg:
-		m.daemonActive = bool(msg)
 	case daemonStatusMsg:
 		m.statusPending = false
-		m.daemonActive = msg.err == nil
-		m.leaseRegistered = msg.err == nil
+		m.daemonActive = msg.err == nil && msg.response.OK
+		m.leaseRegistered = m.daemonActive
+		m.daemonStatus = msg.status
 		if msg.response.Generation != "" {
 			m.daemonGeneration = msg.response.Generation
 		}
-		if msg.err == nil {
-			if msg.status.Shutdown {
-				return m, tea.Quit
-			}
+		if m.daemonActive && msg.status.Shutdown {
+			return m, tea.Quit
 		}
 	case daemonRPCMsg:
 		cmds = append(cmds, m.handleRPCResult(msg))
@@ -611,7 +602,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.addToast("Failed to stop daemon gracefully", toastError)
 		}
-		cmds = append(cmds, checkDaemon())
+		cmds = append(cmds, m.daemonStatusCmd())
 	case dashboardLoadedMsg:
 		m.dashboard = tuiData(msg)
 		m.dashSelected = min(m.dashSelected, max(0, len(m.dashboard.Apps)-1))
@@ -644,7 +635,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) contentHeight() int {
-	contentHeight := m.height - lipgloss.Height(m.renderHeader()) - lipgloss.Height(m.renderTabs()) - lipgloss.Height(m.renderFooter())
+	headerHeight := lipgloss.Height(m.renderHeader())
+	contentHeight := m.height - headerHeight - lipgloss.Height(m.renderTabs(headerHeight)) - lipgloss.Height(m.renderFooter())
 	if contentHeight < 1 {
 		return 1
 	}
@@ -847,14 +839,15 @@ func (m *Model) View() string {
 	m.clickableRegions = nil
 
 	header := m.renderHeader()
-	nav := m.renderTabs()
+	headerHeight := lipgloss.Height(header)
+	nav := m.renderTabs(headerHeight)
 	footer := m.renderFooter()
 
 	contentHeight := m.contentHeight()
 
 	// The body renders below the header and tab bar; regions use raw mouse
 	// coordinates, so they are anchored to the measured body origin.
-	m.contentTop = lipgloss.Height(header) + lipgloss.Height(nav)
+	m.contentTop = headerHeight + lipgloss.Height(nav)
 
 	var body string
 	switch m.activeTab {
@@ -918,10 +911,26 @@ func (m *Model) renderHeader() string {
 		midWidth = 1
 	}
 	line := "  " + left + center(version, midWidth) + right
-	return lipgloss.JoinVertical(lipgloss.Left, padRight(line, m.width), mutedStyle.Render(strings.Repeat("─", max(0, m.width))))
+	lines := []string{padRight(line, m.width)}
+	if m.daemonActive {
+		switch {
+		case m.daemonStatus.ManualPaused:
+			lines = append(lines, amberStyle.Render("TRACKING PAUSED"))
+		case m.daemonStatus.Error != "":
+			reason := strings.Map(func(char rune) rune {
+				if unicode.IsControl(char) {
+					return ' '
+				}
+				return char
+			}, m.daemonStatus.Error)
+			lines = append(lines, truncate(amberStyle.Render("TRACKING UNAVAILABLE: "+reason), m.width))
+		}
+	}
+	lines = append(lines, mutedStyle.Render(strings.Repeat("─", max(0, m.width))))
+	return lipgloss.JoinVertical(lipgloss.Left, lines...)
 }
 
-func (m *Model) renderTabs() string {
+func (m *Model) renderTabs(topRow int) string {
 	var labels []string
 	var underlines []string
 
@@ -980,9 +989,9 @@ func (m *Model) renderTabs() string {
 		w := tabWidths[i]
 		m.clickableRegions = append(m.clickableRegions, clickableRegion{
 			X1:   startX,
-			Y1:   2,
+			Y1:   topRow,
 			X2:   startX + w,
-			Y2:   4,
+			Y2:   topRow + 2,
 			ID:   fmt.Sprintf("tab-%d", i),
 			Kind: "tab",
 		})

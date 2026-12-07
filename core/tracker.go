@@ -43,6 +43,7 @@ type Tracker struct {
 	ipcDone         chan struct{}
 	calendarFactory func() (*sessionCalendar, error)
 	calendarErr     error
+	sessionWriteErr error
 	controller      *daemonController
 	checkpointMu    sync.Mutex
 	mu              sync.Mutex
@@ -275,12 +276,16 @@ func (t *Tracker) writeActiveSession(force bool) {
 		write = storage.WriteCheckpoint
 	}
 	if err := write(sessions, record); err != nil {
+		t.mu.Lock()
+		t.sessionWriteErr = err
+		t.mu.Unlock()
 		log.Printf("ERROR: failed to save active session: %v", err)
 		return
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.sessionWriteErr = nil
 	// Direct helper callers may append while SQLite is busy. Remove only the
 	// snapshot that committed; preserve newer pending intervals and identities.
 	prefixMatches := len(t.pendingSessions) >= len(originals)

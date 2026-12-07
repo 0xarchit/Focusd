@@ -89,9 +89,7 @@ func (t *Tracker) startControlled() error {
 		clients: make(map[string]clientLease), confirmations: make(map[string]resetConfirmation), operations: make(map[string]coreapi.Response), resetRequests: make(map[string]string), shutdownClients: make(map[string]bool)}
 	t.controller = c
 	c.observe(true)
-	if !c.guarded {
-		storage.EnforceRetention()
-	}
+	c.enforceRetention()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -196,9 +194,7 @@ func (t *Tracker) startControlled() error {
 		case <-retentionTicker.C:
 			if !c.busy && !c.guarded {
 				c.observe(false)
-				if !c.guarded {
-					storage.EnforceRetention()
-				}
+				c.enforceRetention()
 			}
 		case <-focusTicker.C:
 			if !c.busy && !c.guarded {
@@ -260,6 +256,14 @@ func (c *daemonController) refreshStatus() {
 		c.status.ManualPaused = storage.IsPaused()
 	}
 	c.status.Error = c.fault
+	if c.status.Error == "" {
+		c.tracker.mu.Lock()
+		writeErr := c.tracker.sessionWriteErr
+		c.tracker.mu.Unlock()
+		if writeErr != nil {
+			c.status.Error = fmt.Sprintf("save tracked activity: %v", writeErr)
+		}
+	}
 }
 func (c *daemonController) data(clientID string) json.RawMessage {
 	c.refreshStatus()
@@ -308,6 +312,22 @@ func (c *daemonController) observe(startup bool) {
 	c.fault = ""
 	c.guarded = false
 	c.checkCalendarFault()
+}
+
+func (c *daemonController) retentionUnavailable() string {
+	if c.guarded {
+		return "retention unavailable while reading the system clock"
+	}
+	if c.guard.hasPendingCheckpoint() {
+		return "retention unavailable while saving the clock checkpoint"
+	}
+	return ""
+}
+
+func (c *daemonController) enforceRetention() {
+	if c.retentionUnavailable() == "" {
+		storage.EnforceRetention()
+	}
 }
 
 func (c *daemonController) checkCalendarFault() bool {
@@ -502,8 +522,7 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 		return c.requestReset(request, response)
 	case "retention-preview":
 		c.observe(false)
-		if c.guarded {
-			response.Error = "retention unavailable while reading the system clock"
+		if response.Error = c.retentionUnavailable(); response.Error != "" {
 			break
 		}
 		preview, err := storage.PreviewRetention(storage.Today())
@@ -518,7 +537,10 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 		return response
 	case "retention-confirm":
 		c.observe(false)
-		if c.guarded || c.retention == nil || !time.Now().Before(c.retentionExpires) || request.ConfirmToken != c.retention.Token {
+		if response.Error = c.retentionUnavailable(); response.Error != "" {
+			break
+		}
+		if c.retention == nil || !time.Now().Before(c.retentionExpires) || request.ConfirmToken != c.retention.Token {
 			response.Error = "retention preview expired; review again"
 			break
 		}
@@ -567,6 +589,10 @@ func (c *daemonController) requestReset(request coreapi.Request, response coreap
 	}
 	delete(c.confirmations, key)
 	c.observe(false)
+	if c.guard.hasPendingCheckpoint() {
+		response.Error = "reset unavailable while saving the clock checkpoint"
+		return response
+	}
 	state := c.guard.State()
 	if c.guarded || state.Epoch != confirmation.epoch {
 		response.Error = "clock changed after reset confirmation; review again"
@@ -609,6 +635,7 @@ func (c *daemonController) finishReset(completion resetCompletion) {
 	c.tracker.lastPersistAt = time.Time{}
 	c.tracker.lastPollAt = time.Time{}
 	c.tracker.calendarErr = nil
+	c.tracker.sessionWriteErr = nil
 	c.tracker.mu.Unlock()
 	_ = coreapi.StopPomodoro()
 	c.reminders.reset()
