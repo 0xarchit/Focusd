@@ -34,19 +34,28 @@ func trustEndpointImage(t *testing.T, endpoint Endpoint) {
 	t.Cleanup(func() { readEndpointOwner = original })
 }
 
-// trustEndpointProcess additionally stubs the connected-listener lookup, so a
-// synthetic endpoint is accepted end to end.
+// trustEndpointProcess additionally stubs the connected-listener and
+// established-connection lookups, so a synthetic endpoint is accepted end to
+// end.
 func trustEndpointProcess(t *testing.T, endpoint Endpoint) {
 	t.Helper()
 	trustEndpointImage(t, endpoint)
-	original := readListenerOwner
+	originalListener := readListenerOwner
 	readListenerOwner = func(remote *net.TCPAddr) (int, error) {
 		if remote == nil {
 			return 0, fmt.Errorf("missing peer address")
 		}
 		return endpoint.PID, nil
 	}
-	t.Cleanup(func() { readListenerOwner = original })
+	t.Cleanup(func() { readListenerOwner = originalListener })
+	originalConnection := readConnectionOwner
+	readConnectionOwner = func(local, remote *net.TCPAddr) (int, error) {
+		if local == nil || remote == nil {
+			return 0, fmt.Errorf("missing connection endpoints")
+		}
+		return endpoint.PID, nil
+	}
+	t.Cleanup(func() { readConnectionOwner = originalConnection })
 }
 
 func TestEndpointRejectsRemoteAndIncompleteDiscovery(t *testing.T) {
@@ -436,6 +445,60 @@ func TestCallNeverSendsTokenToSquattingListener(t *testing.T) {
 	}
 }
 
+// TestCallNeverSendsTokenWhenConnectionOwnerDiffers pins P2: the listener row
+// can still name the daemon while the accepted connection that would carry the
+// token belongs to another process (an inherited/duplicated handle or a port
+// rebind). The established-connection row is the gate, so the token must not be
+// written even though the listener check passes.
+func TestCallNeverSendsTokenWhenConnectionOwnerDiffers(t *testing.T) {
+	setupTempAppData(t)
+	if _, err := EnsureIPCToken(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	endpoint := testEndpoint(t)
+	endpoint.Address = listener.Addr().String()
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	trustEndpointImage(t, endpoint)
+	originalListener := readListenerOwner
+	readListenerOwner = func(*net.TCPAddr) (int, error) { return endpoint.PID, nil }
+	t.Cleanup(func() { readListenerOwner = originalListener })
+	originalConnection := readConnectionOwner
+	readConnectionOwner = func(local, remote *net.TCPAddr) (int, error) {
+		if local == nil || remote == nil {
+			t.Fatalf("connection endpoints missing: local=%v remote=%v", local, remote)
+		}
+		return endpoint.PID + 1, nil
+	}
+	t.Cleanup(func() { readConnectionOwner = originalConnection })
+
+	received := make(chan []byte, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			received <- nil
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		data, _ := io.ReadAll(conn)
+		received <- data
+	}()
+
+	if _, err := Call(Request{Command: "stop"}); err == nil {
+		t.Fatal("token was sent although the accepted connection belongs to another process")
+	}
+	if data := <-received; len(data) != 0 {
+		t.Fatalf("squatting connection received %q", data)
+	}
+}
+
 // TestCallTimeoutIsRetryableAgainstSlowServer pins the client half of P1: the
 // production Call deadline against a server that is still processing yields a
 // recognizable timeout, while a retry against the same daemon succeeds.
@@ -588,6 +651,58 @@ func TestListenerProcessOwnerReadsTheRealTCPTable(t *testing.T) {
 	}
 	if pid != os.Getpid() {
 		t.Fatalf("listener owner = %d; want this process %d", pid, os.Getpid())
+	}
+}
+
+// TestConnectionProcessOwnerReadsTheRealTCPTable pins the established-
+// connection lookup on a real loopback connection: the server-side row is
+// found by matching both endpoints, and its address/port fields are decoded
+// with the right byte order.
+func TestConnectionProcessOwnerReadsTheRealTCPTable(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- conn
+	}()
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var server net.Conn
+	select {
+	case server = <-accepted:
+	case err := <-acceptErr:
+		t.Fatalf("accept: %v", err)
+	}
+	defer server.Close()
+	local, ok := client.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		t.Fatal("expected a TCP local address")
+	}
+	remote, ok := client.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		t.Fatal("expected a TCP remote address")
+	}
+	pid, err := connectionProcessOwner(local, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid != os.Getpid() {
+		t.Fatalf("connection owner = %d; want this process %d", pid, os.Getpid())
+	}
+	if _, err := connectionProcessOwner(local, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}); err == nil {
+		t.Fatal("a connection row was invented for an unused peer")
 	}
 }
 

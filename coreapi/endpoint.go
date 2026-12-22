@@ -225,16 +225,36 @@ func RemoveEndpoint(generation string) error {
 // connected peer. It is a variable so tests can simulate listeners.
 var readListenerOwner = listenerProcessOwner
 
+// readConnectionOwner resolves the process owning the established connection
+// that will carry the request. It is a variable so tests can simulate a
+// listener whose accepted connection is owned by another process.
+var readConnectionOwner = connectionProcessOwner
+
 // verifyConnectedPeer confirms that the socket just connected to belongs to
 // the daemon the endpoint advertises, before the long-lived token is written.
 // The PID and image check before dialing is independent of the connected
 // socket: a crashed daemon's port can be reused by any local process while the
-// advertised PID is still briefly resolvable. Residual race: the listener can
-// change owner between connect and the TCP table query. The check fails
-// closed in that case, except that a recycled PID matching both the published
-// PID and image would still be trusted - the same limit as any PID-based
-// identity on Windows.
+// advertised PID is still briefly resolvable.
+//
+// The listener row alone is not enough: it names the process that bound the
+// port, not the process that accepted this connection. A squatter can accept
+// on the daemon's listener through an inherited or duplicated socket handle,
+// and the port can be rebound between connect and the table query. The
+// established connection row - local endpoint equal to the peer, remote
+// endpoint equal to us - names the process that actually owns the socket the
+// token would be written to, so that row is the gate.
+//
+// Residual races: the connection row can be recycled between connect and the
+// query, and a socket handle inherited or duplicated after accept can make the
+// row's owner differ from the code that ultimately reads the token. Both fail
+// closed here (missing row or owner mismatch refuses the token), except that a
+// recycled PID matching both the published PID and image would still be
+// trusted - the same limit as any PID-based identity on Windows.
 func verifyConnectedPeer(conn net.Conn, endpoint Endpoint) error {
+	local, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return fmt.Errorf("local connection address is unavailable")
+	}
 	remote, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
 		return fmt.Errorf("connected peer address is unavailable")
@@ -246,12 +266,19 @@ func verifyConnectedPeer(conn net.Conn, endpoint Endpoint) error {
 	if pid != endpoint.PID {
 		return fmt.Errorf("listener %s is owned by process %d, not daemon process %d", remote, pid, endpoint.PID)
 	}
+	pid, err = readConnectionOwner(local, remote)
+	if err != nil {
+		return fmt.Errorf("verify connection %s -> %s: %w", local, remote, err)
+	}
+	if pid != endpoint.PID {
+		return fmt.Errorf("connection %s -> %s is owned by process %d, not daemon process %d", local, remote, pid, endpoint.PID)
+	}
 	exePath, _, err := readEndpointOwner(pid)
 	if err != nil {
 		return fmt.Errorf("daemon process %d is not running: %w", pid, err)
 	}
 	if exePath == "" || !strings.EqualFold(filepath.Clean(exePath), filepath.Clean(endpoint.ExePath)) {
-		return fmt.Errorf("listener %s is owned by an unexpected executable", remote)
+		return fmt.Errorf("connection %s -> %s is owned by an unexpected executable", local, remote)
 	}
 	return nil
 }
@@ -267,7 +294,8 @@ type mibTCPRowOwnerPID struct {
 }
 
 const (
-	tcpTableOwnerPIDListener = 3 // TCP_TABLE_OWNER_PID_LISTENER
+	tcpTableOwnerPIDListener    = 3 // TCP_TABLE_OWNER_PID_LISTENER
+	tcpTableOwnerPIDConnections = 4 // TCP_TABLE_OWNER_PID_CONNECTIONS
 )
 
 var (
@@ -275,20 +303,21 @@ var (
 	procGetExtendedTCPTable = iphlpapi.NewProc("GetExtendedTcpTable")
 )
 
-// tcpListenerRows returns the IPv4 listening sockets with their owning PIDs.
-func tcpListenerRows() ([]mibTCPRowOwnerPID, error) {
+// tcpOwnerRows returns the IPv4 TCP table rows of one class with their owning
+// PIDs.
+func tcpOwnerRows(tableClass uint32) ([]mibTCPRowOwnerPID, error) {
 	var size uint32
-	ret, _, callErr := procGetExtendedTCPTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), tcpTableOwnerPIDListener, 0)
+	ret, _, callErr := procGetExtendedTCPTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), uintptr(tableClass), 0)
 	if ret != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
-		return nil, fmt.Errorf("measure TCP listener table: %w", callErr)
+		return nil, fmt.Errorf("measure TCP table %d: %w", tableClass, callErr)
 	}
 	if size < 4 {
-		return nil, fmt.Errorf("TCP listener table is too small")
+		return nil, fmt.Errorf("TCP table %d is too small", tableClass)
 	}
 	buffer := make([]byte, size)
-	ret, _, callErr = procGetExtendedTCPTable.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), tcpTableOwnerPIDListener, 0)
+	ret, _, callErr = procGetExtendedTCPTable.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), uintptr(tableClass), 0)
 	if ret != 0 {
-		return nil, fmt.Errorf("read TCP listener table: %w", callErr)
+		return nil, fmt.Errorf("read TCP table %d: %w", tableClass, callErr)
 	}
 	count := *(*uint32)(unsafe.Pointer(&buffer[0]))
 	if count == 0 {
@@ -300,6 +329,18 @@ func tcpListenerRows() ([]mibTCPRowOwnerPID, error) {
 	result := make([]mibTCPRowOwnerPID, count)
 	copy(result, rows)
 	return result, nil
+}
+
+// tcpListenerRows returns the IPv4 listening sockets with their owning PIDs.
+func tcpListenerRows() ([]mibTCPRowOwnerPID, error) {
+	return tcpOwnerRows(tcpTableOwnerPIDListener)
+}
+
+// tcpConnectionRows returns the IPv4 connection endpoints with their owning
+// PIDs. An established loopback connection appears twice: once owned by the
+// client and once by the server.
+func tcpConnectionRows() ([]mibTCPRowOwnerPID, error) {
+	return tcpOwnerRows(tcpTableOwnerPIDConnections)
 }
 
 // listenerProcessOwner finds the PID owning the listening socket for one
@@ -332,6 +373,48 @@ func listenerProcessOwner(remote *net.TCPAddr) (int, error) {
 	}
 	if owner < 0 {
 		return 0, fmt.Errorf("no listener owns %s", remote)
+	}
+	return owner, nil
+}
+
+// connectionProcessOwner finds the PID owning the established socket whose
+// local endpoint is remote and whose remote endpoint is local: that is the
+// server side of the connection, the process that accepted it. Matching both
+// endpoints distinguishes it from the client's own row for the same
+// connection. The caller's local and remote addresses are literal IPv4
+// loopback addresses, so only the IPv4 table is consulted.
+func connectionProcessOwner(local, remote *net.TCPAddr) (int, error) {
+	if local == nil || remote == nil {
+		return 0, fmt.Errorf("missing connection endpoints")
+	}
+	localIP := local.IP.To4()
+	remoteIP := remote.IP.To4()
+	if localIP == nil || remoteIP == nil {
+		return 0, fmt.Errorf("connection %s -> %s is not IPv4", local, remote)
+	}
+	rows, err := tcpConnectionRows()
+	if err != nil {
+		return 0, err
+	}
+	wantLocalAddr := binary.LittleEndian.Uint32(remoteIP)
+	wantLocalPort := uint16(remote.Port)
+	wantRemoteAddr := binary.LittleEndian.Uint32(localIP)
+	wantRemotePort := uint16(local.Port)
+	owner := -1
+	for _, row := range rows {
+		if row.LocalAddr != wantLocalAddr || reverseBytes16(uint16(row.LocalPort)) != wantLocalPort {
+			continue
+		}
+		if row.RemoteAddr != wantRemoteAddr || reverseBytes16(uint16(row.RemotePort)) != wantRemotePort {
+			continue
+		}
+		if owner != -1 && int(row.OwningPID) != owner {
+			return 0, fmt.Errorf("connection %s -> %s has multiple owners", local, remote)
+		}
+		owner = int(row.OwningPID)
+	}
+	if owner < 0 {
+		return 0, fmt.Errorf("no connection row owns %s -> %s", local, remote)
 	}
 	return owner, nil
 }

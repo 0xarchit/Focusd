@@ -94,9 +94,17 @@ var errDaemonStillRunning = errors.New("focusd daemon is still running")
 // nothing about the daemon: the request may be queued behind a slow database
 // operation, or the reply may have been lost after it was applied. The daemon
 // state decides instead. While it is alive or still processing, retry stop
-// within the same bounded window. A forced kill is allowed only when the state
-// check also fails for the whole window (errDaemonUnresponsive).
+// within the same bounded window. A forced kill is allowed only when no probe
+// ever confirmed the daemon alive and the state check kept failing for the
+// whole window (errDaemonUnresponsive): one confirmed sighting is enough to
+// make the outcome uncertain (errDaemonStillRunning), even if a later probe is
+// inconclusive.
 func stopDaemon(call func(coreapi.Request) (coreapi.Response, error), probe func() coreapi.DaemonLiveness, now func() time.Time, wait func(time.Duration)) (coreapi.Response, error) {
+	// sawAlive preserves liveness evidence across the retry window. Without
+	// it, an alive-then-unknown probe sequence would be classified from the
+	// last probe alone and could authorize killing a daemon that was seen
+	// running moments earlier.
+	sawAlive := false
 	deadline := now().Add(stopRetryWindow)
 	for {
 		response, err := call(coreapi.Request{Command: "stop"})
@@ -115,13 +123,13 @@ func stopDaemon(call func(coreapi.Request) (coreapi.Response, error), probe func
 		case coreapi.DaemonStopped:
 			return response, err
 		case coreapi.DaemonAlive:
-			if !now().Before(deadline) {
+			sawAlive = true
+		}
+		if !now().Before(deadline) {
+			if sawAlive {
 				return response, fmt.Errorf("%w: %w", errDaemonStillRunning, err)
 			}
-		default:
-			if !now().Before(deadline) {
-				return response, fmt.Errorf("%w: %w", errDaemonUnresponsive, err)
-			}
+			return response, fmt.Errorf("%w: %w", errDaemonUnresponsive, err)
 		}
 		wait(stopRetryInterval)
 	}

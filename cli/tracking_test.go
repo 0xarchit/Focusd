@@ -133,6 +133,37 @@ func TestStopDaemonNeverKillsWhileDaemonAlive(t *testing.T) {
 	}
 }
 
+// TestStopDaemonKeepsEarlierLivenessEvidence pins P1: the first probe confirms
+// the daemon alive, every later probe is inconclusive. Expiry of the retry
+// window must still be the uncertain outcome, not the kill-eligible one.
+func TestStopDaemonKeepsEarlierLivenessEvidence(t *testing.T) {
+	clock := time.Unix(0, 0)
+	timeout := errors.New("read IPC envelope: i/o timeout")
+	probes := 0
+	probe := func() coreapi.DaemonLiveness {
+		probes++
+		if probes == 1 {
+			return coreapi.DaemonAlive
+		}
+		return coreapi.DaemonUnknown
+	}
+	_, err := stopDaemon(
+		func(coreapi.Request) (coreapi.Response, error) { return coreapi.Response{}, timeout },
+		probe,
+		func() time.Time { return clock },
+		func(delay time.Duration) { clock = clock.Add(delay) },
+	)
+	if !errors.Is(err, errDaemonStillRunning) || errors.Is(err, errDaemonUnresponsive) {
+		t.Fatalf("err=%v; want a still-running outcome that forbids a kill", err)
+	}
+	if probes < 2 {
+		t.Fatalf("probes=%d; want the retry window to exhaust with a final inconclusive probe", probes)
+	}
+	if !errors.Is(err, timeout) {
+		t.Fatalf("err=%v; want the client timeout preserved", err)
+	}
+}
+
 // TestStopDaemonReportsUnresponsiveOnlyWhenStateCheckFails pins that the
 // bounded fallback remains: no stop answer and no state confirmation for the
 // whole window is the one outcome that may justify a forced kill.
