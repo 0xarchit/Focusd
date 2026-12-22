@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
@@ -32,12 +33,22 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 	}
 	key := "reset_result:" + requestID
 	result := ResetResult{}
+	commitStarted := false
 	if withBackup {
 		path, err := BackupTrackingDatabase()
 		if err != nil {
 			return result, err
 		}
 		result.BackupPath = path
+		defer func() {
+			// A known abort never consumes a recovery slot. Once commit
+			// has been attempted, keep the snapshot if its outcome is unclear.
+			if !commitStarted {
+				if err := removeBackup(path); err != nil {
+					log.Printf("WARN: could not remove unused reset backup: %v", err)
+				}
+			}
+		}()
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -74,8 +85,14 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 	if err := setConfigTx(tx, key, string(encoded)); err != nil {
 		return result, err
 	}
+	commitStarted = true
 	if err := tx.Commit(); err != nil {
 		return result, err
+	}
+	if result.BackupPath != "" {
+		if err := pruneResetBackups(result.BackupPath); err != nil {
+			log.Printf("WARN: could not prune older reset backups: %v", err)
+		}
 	}
 	if _, err := db.Exec(`VACUUM`); err != nil {
 		result.Warning = "History was deleted; database compaction failed: " + err.Error()

@@ -277,7 +277,12 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 			updateEndpoint = func() (coreapi.Endpoint, error) {
 				return coreapi.Endpoint{Generation: "generation", ExePath: exe}, nil
 			}
+			restarted := false
 			updateRPC = func(request coreapi.Request) (coreapi.Response, error) {
+				if restarted && request.Command == "status" {
+					data, _ := json.Marshal(map[string]any{"pid": 42, "exe_path": exe})
+					return coreapi.Response{OK: true, Data: data}, nil
+				}
 				switch request.Command {
 				case "shutdown-clients", "status":
 					return coreapi.Response{OK: true, Data: json.RawMessage("{\"active_clients\":0}")}, nil
@@ -307,12 +312,13 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 			stageInstaller = func(io.Reader, string, int64) (updateStage, error) {
 				return &fakeUpdateStage{events: &events}, nil
 			}
-			updateStartDaemon = func(path string) error {
+			updateStartDaemon = func(path string) (uint32, error) {
 				if path != exe || elapsed < tc.exitsAt {
 					t.Fatalf("started %q at %s; expected %q after %s", path, elapsed, exe, tc.exitsAt)
 				}
 				events = append(events, "restart")
-				return nil
+				restarted = true
+				return 42, nil
 			}
 			if err := performUpdate("3.1.1"); err == nil || errors.Is(err, errTrackingNeedsStart) != tc.wantManual {
 				t.Fatalf("update error = %v; expected abort with manual recovery = %v", err, tc.wantManual)

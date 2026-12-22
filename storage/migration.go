@@ -223,9 +223,6 @@ func BackupTrackingDatabase() (string, error) {
 	if snapErr != nil {
 		return "", snapErr
 	}
-	if err := pruneResetBackups(path); err != nil {
-		log.Printf("WARN: could not prune older reset backups: %v", err)
-	}
 	return path, nil
 }
 

@@ -26,7 +26,7 @@ type shutdownControl struct {
 	count    func(string, string) (int, error)
 	now      func() time.Time
 	wait     func(time.Duration)
-	start    func(string) error
+	start    func(string) (uint32, error)
 }
 
 func runShutdownClients(args []string) {
@@ -163,10 +163,43 @@ func (control shutdownControl) restoreTracking(exePath string) error {
 	if err := control.waitForExit(filepath.Dir(exePath), false, time.Minute); err != nil {
 		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
 	}
-	if err := control.start(exePath); err != nil {
+	pid, err := control.start(exePath)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
+	}
+	if err := control.waitForReady(pid, exePath); err != nil {
 		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
 	}
 	return nil
+}
+
+func (control shutdownControl) waitForReady(pid uint32, exePath string) error {
+	deadline := control.now().Add(10 * time.Second)
+	var lastErr error
+	for control.now().Before(deadline) {
+		response, err := control.call(coreapi.Request{Command: "status"})
+		var status struct {
+			PID     uint32 `json:"pid"`
+			ExePath string `json:"exe_path"`
+			Error   string `json:"error"`
+		}
+		if err == nil {
+			err = json.Unmarshal(response.Data, &status)
+			if err == nil {
+				switch {
+				case !response.OK || status.PID != pid || !strings.EqualFold(filepath.Clean(status.ExePath), filepath.Clean(exePath)):
+					err = fmt.Errorf("status response does not identify the started daemon")
+				case status.Error != "":
+					err = errors.New(status.Error)
+				default:
+					return nil
+				}
+			}
+		}
+		lastErr = err
+		control.wait(100 * time.Millisecond)
+	}
+	return fmt.Errorf("background process %d did not report authenticated readiness: %w", pid, lastErr)
 }
 
 func (control shutdownControl) request(endpoint coreapi.Endpoint, command string) (coreapi.Response, error) {

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,10 +17,9 @@ import (
 //     releases its own snapshot only when that snapshot is provably current -
 //     and a failed migration deletes nothing either, because its copy may be
 //     the only recovery point.
-//   - A history reset writes backups/focusd-<id>.db. That directory is capped
-//     at resetBackupLimit files: one earlier rollback point survives a second
-//     reset, while deleted history (window titles included) cannot pile up in
-//     side files forever.
+//   - A history reset writes backups/focusd-<id>.db. Only snapshots referenced
+//     by committed reset receipts count toward the resetBackupLimit. An
+//     interrupted attempt cannot evict an earlier recovery point.
 const resetBackupLimit = 2
 
 // migrationBackupLimit keeps exactly the backup written by the migration that
@@ -92,14 +92,64 @@ func pruneMigrationBackups(keep string) error {
 	return pruneBackupFiles(dbPath+".*"+migrationBackupSuffix, keep, migrationBackupLimit)
 }
 
-// pruneResetBackups caps backups/ at resetBackupLimit, always keeping keep
-// (the verified copy just written).
+// pruneResetBackups rotates the recovery points of committed history wipes.
 func pruneResetBackups(keep string) error {
 	dir, err := getDataDir()
 	if err != nil {
 		return err
 	}
-	return pruneBackupFiles(filepath.Join(dir, "backups", "focusd-*.db"), keep, resetBackupLimit)
+	dbPath, err := GetDBPath()
+	if err != nil {
+		return err
+	}
+	lock, err := lockBackupPrune(dbPath)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
+	paths, err := listBackupsNewestFirst(filepath.Join(dir, "backups", "focusd-*.db"), keep)
+	if err != nil || !containsBackup(paths, keep) {
+		return err
+	}
+	rows, err := db.Query(`SELECT value FROM config WHERE key GLOB 'reset_result:*'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	committed := make(map[string]bool, len(paths))
+	for rows.Next() {
+		var receipt string
+		if err := rows.Scan(&receipt); err != nil {
+			return err
+		}
+		var result ResetResult
+		if err := json.Unmarshal([]byte(receipt), &result); err != nil {
+			return err
+		}
+		if result.Generation != 0 && result.BackupPath != "" {
+			committed[filepath.Clean(result.BackupPath)] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !committed[filepath.Clean(keep)] {
+		return nil
+	}
+	retained := 0
+	for _, path := range paths {
+		if !committed[filepath.Clean(path)] {
+			continue
+		}
+		retained++
+		if retained > resetBackupLimit {
+			if err := removeBackup(path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // pruneBackupFiles keeps the newest limit files matching pattern and removes

@@ -396,7 +396,7 @@ func prepareUpdateProcesses() (func() error, error) {
 
 	// An acknowledged stop can outlive preparation, especially during a reset.
 	// If installation aborts, wait for that shutdown before restoring tracking.
-	control := shutdownControl{count: updateCount, now: updateNow, wait: updateWait, start: updateStartDaemon}
+	control := shutdownControl{call: updateRPC, count: updateCount, now: updateNow, wait: updateWait, start: updateStartDaemon}
 	restart := func() error { return control.restoreTracking(endpoint.ExePath) }
 	if stopErr != nil {
 		return restart, fmt.Errorf("stop daemon before update: %w", stopErr)

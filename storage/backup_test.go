@@ -194,11 +194,11 @@ func TestResetBackupsAreCapped(t *testing.T) {
 
 	var paths []string
 	for i := 0; i < resetBackupLimit+3; i++ {
-		path, err := BackupTrackingDatabase()
+		result, err := ResetTrackingData(fmt.Sprintf("reset-%d", i), true)
 		if err != nil {
 			t.Fatalf("backup %d failed: %v", i, err)
 		}
-		paths = append(paths, path)
+		paths = append(paths, result.BackupPath)
 	}
 
 	matches, err := filepath.Glob(filepath.Join(os.Getenv("APPDATA"), "focusd", "backups", "focusd-*.db"))
@@ -244,7 +244,7 @@ func TestBackupPruneAlwaysKeepsVerifiedCopy(t *testing.T) {
 	writeBackupFixture(t, old, now.Add(-2*time.Hour))
 	writeBackupFixture(t, newest, now.Add(-time.Hour))
 
-	if err := pruneResetBackups(keep); err != nil {
+	if err := pruneBackupFiles(filepath.Join(backupDir, "focusd-*.db"), keep, resetBackupLimit); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(keep); err != nil {
@@ -268,14 +268,14 @@ func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T
 	}
 	var oldest string
 	for i := 0; i < resetBackupLimit; i++ {
-		path, err := BackupTrackingDatabase()
+		result, err := ResetTrackingData(fmt.Sprintf("reset-%d", i), true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if i == 0 {
-			oldest = path
+			oldest = result.BackupPath
 			past := time.Now().Add(-time.Hour)
-			if err := os.Chtimes(path, past, past); err != nil {
+			if err := os.Chtimes(oldest, past, past); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -285,7 +285,7 @@ func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T
 	if count, err := RetainedBackupCount(); err != nil || count != resetBackupLimit {
 		t.Fatalf("backup count before prune = %d, %v", count, err)
 	}
-	latest, err := BackupTrackingDatabase()
+	latest, err := ResetTrackingData("final-reset", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T
 			t.Errorf("expected %s to be removed: %v", removed, err)
 		}
 	}
-	backup, err := sql.Open("sqlite", readOnlyURI(latest))
+	backup, err := sql.Open("sqlite", readOnlyURI(latest.BackupPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,5 +305,61 @@ func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T
 	var integrity string
 	if err := backup.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("published backup integrity = %q, %v", integrity, err)
+	}
+}
+
+func TestFailedResetsKeepEarlierCommittedBackups(t *testing.T) {
+	setupStorageEnv(t)
+	var backups []string
+	for i := range resetBackupLimit {
+		result, err := ResetTrackingData(fmt.Sprintf("committed-%d", i), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		backups = append(backups, result.BackupPath)
+	}
+	sample := checkpointSession("retained-data", time.Now().Add(-time.Minute).Truncate(time.Second))
+	sample.Generation = resetBackupLimit
+	if err := WriteCheckpoint([]*Session{sample}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER fail_wipe BEFORE DELETE ON sessions
+		BEGIN SELECT RAISE(ABORT, 'wipe failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := ResetTrackingData(fmt.Sprintf("failed-%d", i), true); err == nil {
+			t.Fatal("wipe unexpectedly committed")
+		}
+	}
+	for _, path := range backups {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("earlier recovery file %s was lost: %v", path, err)
+		}
+	}
+	if count, err := RetainedBackupCount(); err != nil || count != resetBackupLimit {
+		t.Fatalf("backup count after failed resets = %d, %v", count, err)
+	}
+
+	// A verified snapshot can also be left behind by an interruption before
+	// the wipe commits. It must not displace the earlier committed recovery copy.
+	if _, err := db.Exec(`DROP TRIGGER fail_wipe`); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(backups[0], old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BackupTrackingDatabase(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResetTrackingData("next-committed", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(backups[1]); err != nil {
+		t.Fatalf("uncommitted snapshot displaced a committed backup: %v", err)
+	}
+	if _, err := os.Stat(backups[0]); !os.IsNotExist(err) {
+		t.Fatalf("oldest committed copy should be rotated: %v", err)
 	}
 }

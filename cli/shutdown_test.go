@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -45,9 +46,9 @@ func fakeShutdown(t *testing.T) (shutdownControl, *[]string, *int, *int) {
 		},
 		now:  func() time.Time { return clock },
 		wait: func(delay time.Duration) { clock = clock.Add(delay) },
-		start: func(path string) error {
+		start: func(path string) (uint32, error) {
 			t.Fatalf("unexpected restart of %s", path)
-			return nil
+			return 0, nil
 		},
 	}
 	return control, &commands, &clients, &daemons
@@ -200,9 +201,14 @@ func TestInstallerAbortRestoresDaemonAfterAcceptedShutdown(t *testing.T) {
 		t.Run(tc.state, func(t *testing.T) {
 			control, _, _, _ := fakeShutdown(t)
 			call, count := control.call, control.count
-			var stopRequested bool
+			var stopRequested, restarted bool
 			started := control.now()
 			control.call = func(request coreapi.Request) (coreapi.Response, error) {
+				if request.Command == "status" && restarted {
+					endpoint, _ := control.endpoint()
+					data, _ := json.Marshal(map[string]any{"pid": 42, "exe_path": endpoint.ExePath})
+					return coreapi.Response{OK: true, Data: data}, nil
+				}
 				response, err := call(request)
 				if request.Command != "stop" {
 					return response, err
@@ -222,21 +228,64 @@ func TestInstallerAbortRestoresDaemonAfterAcceptedShutdown(t *testing.T) {
 				}
 				return count(name, dir)
 			}
-			restarted := false
 			endpoint, err := control.endpoint()
 			if err != nil {
 				t.Fatal(err)
 			}
-			control.start = func(path string) error {
+			control.start = func(path string) (uint32, error) {
 				if path != endpoint.ExePath || control.now().Sub(started) < tc.exitsAt {
 					t.Fatalf("unsafe restart of %s at %s", path, control.now().Sub(started))
 				}
 				restarted = true
-				return nil
+				return 42, nil
 			}
 			err = control.prepare(`C:\Focusd`)
 			if err == nil || errors.Is(err, errTrackingNeedsStart) || !restarted {
 				t.Fatalf("installer preparation result = %v, restarted = %v", err, restarted)
+			}
+		})
+	}
+}
+
+func TestRestoreTrackingRequiresReadinessFromStartedDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pid    int
+		health string
+		err    error
+	}{
+		{name: "no authenticated status", err: os.ErrNotExist},
+		{name: "another daemon answers", pid: 73},
+		{name: "started daemon reports a tracking error", pid: 42, health: "database unavailable"},
+		{name: "started daemon is ready", pid: 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control, _, _, daemons := fakeShutdown(t)
+			*daemons = 0
+			endpoint, _ := control.endpoint()
+			control.start = func(string) (uint32, error) { return 42, nil }
+			probes := 0
+			control.call = func(request coreapi.Request) (coreapi.Response, error) {
+				probes++
+				if request.Command != "status" {
+					t.Fatalf("unexpected readiness RPC: %+v", request)
+				}
+				if probes == 1 {
+					return coreapi.Response{}, os.ErrNotExist
+				}
+				data, _ := json.Marshal(map[string]any{"pid": tc.pid, "exe_path": endpoint.ExePath, "error": tc.health})
+				return coreapi.Response{OK: tc.err == nil, Data: data}, tc.err
+			}
+			err := control.restoreTracking(endpoint.ExePath)
+			wantReady := tc.err == nil && tc.pid == 42 && tc.health == ""
+			if wantReady && err != nil {
+				t.Fatal(err)
+			}
+			if !wantReady && !errors.Is(err, errTrackingNeedsStart) {
+				t.Fatalf("readiness failed without manual recovery instructions: %v", err)
+			}
+			if probes < 2 {
+				t.Fatal("recovery did not retry when the endpoint initially was unavailable")
 			}
 		})
 	}

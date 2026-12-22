@@ -231,16 +231,16 @@ func createPrivateUpdateDirectory(path string) error {
 
 // StartUpdateDaemon restarts only the image identified by the authenticated
 // daemon endpoint. It never searches PATH or replaces installation files.
-func StartUpdateDaemon(path string) error {
+func StartUpdateDaemon(path string) (uint32, error) {
 	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Base(path), DaemonProcessName) {
-		return fmt.Errorf("invalid daemon restart path")
+		return 0, fmt.Errorf("invalid daemon restart path")
 	}
 	command := exec.Command(path)
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP}
 	if err := command.Start(); err != nil {
-		return err
+		return 0, err
 	}
-	return command.Process.Release()
+	return uint32(command.Process.Pid), command.Process.Release()
 }
 
 func lockVerifiedInstaller(path, expectedSHA string) (*os.File, error) {

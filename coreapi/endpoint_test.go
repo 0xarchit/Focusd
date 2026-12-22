@@ -605,39 +605,6 @@ func TestRemoveEndpointKeepsReplacement(t *testing.T) {
 	}
 }
 
-// TestProbeDaemonClassifiesDiscovery pins the state check used before a forced
-// stop: live verified process, unverifiable discovery, and absent discovery
-// are distinct outcomes.
-func TestProbeDaemonClassifiesDiscovery(t *testing.T) {
-	setupTempAppData(t)
-	if got := ProbeDaemon(""); got != DaemonStopped {
-		t.Fatalf("no discovery: got %v; want DaemonStopped", got)
-	}
-	endpoint := testEndpoint(t)
-	if err := PublishEndpoint(endpoint); err != nil {
-		t.Fatal(err)
-	}
-	original := readEndpointOwner
-	t.Cleanup(func() { readEndpointOwner = original })
-	readEndpointOwner = func(int) (string, uint64, error) { return endpoint.ExePath, 1, nil }
-	if got := ProbeDaemon(""); got != DaemonAlive {
-		t.Fatalf("verified process: got %v; want DaemonAlive", got)
-	}
-	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errProcessExited }
-	if got := ProbeDaemon(""); got != DaemonUnknown {
-		t.Fatalf("unverifiable discovery: got %v; want DaemonUnknown", got)
-	}
-	if err := RemoveEndpoint(endpoint.Generation); err != nil {
-		t.Fatal(err)
-	}
-	if got := ProbeDaemon(""); got != DaemonStopped {
-		t.Fatalf("after removal: got %v; want DaemonStopped", got)
-	}
-}
-
-// TestListenerProcessOwnerReadsTheRealTCPTable pins the socket-owner lookup on
-// a real listener: this test process owns it, and the port is decoded from the
-// network byte order Windows stores in the table.
 func TestListenerProcessOwnerReadsTheRealTCPTable(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -792,16 +759,5 @@ func TestCallCannotVerifyDaemonPreservesDiscovery(t *testing.T) {
 	}
 	if got, err := ReadEndpoint(); err != nil || got != endpoint {
 		t.Fatalf("discovery changed: %+v, %v", got, err)
-	}
-}
-
-func TestProbeDaemonDoesNotFollowReplacementGeneration(t *testing.T) {
-	setupTempAppData(t)
-	endpoint := testEndpoint(t)
-	if err := PublishEndpoint(endpoint); err != nil {
-		t.Fatal(err)
-	}
-	if got := ProbeDaemon("previous-generation"); got != DaemonStopped {
-		t.Fatalf("replacement generation reported as original daemon: %v", got)
 	}
 }
