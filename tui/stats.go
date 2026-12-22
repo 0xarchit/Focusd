@@ -12,27 +12,24 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+// statsCompactHeight is the body height below which the stacked stats layout
+// no longer fits, so only the focused panel is drawn (the dashboard uses the
+// same focus-driven approach at small sizes). Every panel stays reachable by
+// cycling focus with Tab.
+const statsCompactHeight = 30
+
 func (m *Model) statsVisibleRows(isBrowser bool) int {
-	inner := m.width - 2
 	contentHeight := m.contentHeight()
+	if contentHeight < statsCompactHeight {
+		// One panel owns the whole body: borders (2), padding (2), and the
+		// table header plus divider (2) leave the rest for rows.
+		return max(3, contentHeight-6)
+	}
+	inner := m.width - 2
 	if inner >= 120 {
 		return max(3, min(10, contentHeight-15))
 	}
-	if contentHeight < 30 {
-		hide := m.panelFocus != 2
-		if !isBrowser {
-			hide = m.panelFocus == 2 || m.panelFocus == 3
-		}
-		if hide {
-			return 0
-		}
-		return max(4, contentHeight-12)
-	}
 	return max(3, min(6, (contentHeight-15)/2))
-}
-
-func (m Model) loadStatsCmd() tea.Cmd {
-	return loadStats(m.statsRange, m.statsCustomFrom, m.statsCustomTo)
 }
 
 func (m Model) handleCustomRangeModalKey(msg tea.KeyMsg) (Model, tea.Cmd) {
@@ -69,7 +66,7 @@ func (m Model) handleCustomRangeModalKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.statsCustomTo = to
 		m.modal = modal{}
 		m.refreshing = true
-		return m, m.loadStatsCmd()
+		return m, m.beginStatsLoad()
 	default:
 		for _, r := range msg.Runes {
 			if r < '0' || r > '9' {
@@ -100,11 +97,11 @@ func (m Model) handleStatsKey(key string) (Model, tea.Cmd) {
 	case "h", "left":
 		m.statsRange = (m.statsRange + 3) % 4
 		m.refreshing = true
-		return m, m.loadStatsCmd()
+		return m, m.beginStatsLoad()
 	case "l", "right":
 		m.statsRange = (m.statsRange + 1) % 4
 		m.refreshing = true
-		return m, m.loadStatsCmd()
+		return m, m.beginStatsLoad()
 	case "enter":
 		if m.panelFocus == 0 && m.statsRange == 3 {
 			m.statsCustomDraftFrom = m.statsCustomFrom
@@ -237,6 +234,9 @@ func validateCustomRange(from, to string, now time.Time) (string, string, error)
 }
 
 func (m *Model) renderStats(width, height int) string {
+	if height < statsCompactHeight {
+		return m.renderFocusedStats(width, height)
+	}
 	inner := width - 2
 	rangeSelector := m.renderRangeSelector(inner - 4)
 	topPanel := panelWithHover("TIME RANGE", "", inner, "\n"+rangeSelector+"\n", m.panelFocus == 0, m.hoveredPanel == 0)
@@ -296,6 +296,31 @@ func (m *Model) renderStats(width, height int) string {
 	})
 
 	return lipgloss.JoinVertical(lipgloss.Left, topPanel, middleRow, historyPanel)
+}
+
+// renderFocusedStats draws only the focused panel when the terminal is too
+// short for the stacked layout. Without it the history panel is pushed below
+// the visible body and can never be reached at the supported 80x24 minimum.
+func (m *Model) renderFocusedStats(width, height int) string {
+	inner := width - 2
+	var view string
+	switch m.panelFocus {
+	case 1:
+		view = panelWithHover("APPLICATION BREAKDOWN", "", inner, "\n"+m.renderUsageBreakdown(inner, m.statsVisibleRows(false))+"\n", true, m.hoveredPanel == 1)
+	case 2:
+		view = panelWithHover("BROWSER USAGE", "", inner, "\n"+m.renderBrowserUsage(inner, m.statsVisibleRows(true))+"\n", true, m.hoveredPanel == 2)
+	case 3:
+		view = m.renderDailyHistory(inner)
+	default:
+		view = panelWithHover("TIME RANGE", "", inner, "\n"+m.renderRangeSelector(inner-4)+"\n", true, m.hoveredPanel == 0)
+	}
+	m.clickableRegions = append(m.clickableRegions, clickableRegion{
+		X1: 0, Y1: m.contentTop, X2: lipgloss.Width(view),
+		Y2:   m.clampBodyBottom(m.contentTop+lipgloss.Height(view), height),
+		ID:   fmt.Sprintf("panel-%d", m.panelFocus),
+		Kind: "panel",
+	})
+	return view
 }
 
 func (m *Model) renderRangeSelector(width int) string {
@@ -370,7 +395,7 @@ func (m *Model) renderRangeSelector(width int) string {
 		kpiParts = append(kpiParts, fmt.Sprintf("App Launches: %s", cyanStyle.Render(fmt.Sprintf("%d", m.stats.TotalAppLaunches))))
 	}
 
-	div := mutedStyle.Render(strings.Repeat("─", min(width, 70)))
+	div := mutedStyle.Render(strings.Repeat("─", min(max(0, width), 70)))
 
 	kpiBlock := center(selector, width) + "\n" +
 		center(div, width) + "\n" +

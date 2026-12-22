@@ -263,3 +263,19 @@ func takeCells(s string, limit int) (string, bool) {
 	}
 	return sb.String(), false
 }
+
+// tailCells returns the trailing part of s that fits in limit display cells.
+// Input fields use it so a value longer than the field scrolls and the newest
+// characters stay visible while typing.
+func tailCells(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	out := []rune(s)
+	width := runewidth.StringWidth(s)
+	for width > limit && len(out) > 0 {
+		width -= runewidth.RuneWidth(out[0])
+		out = out[1:]
+	}
+	return string(out)
+}

@@ -61,8 +61,15 @@ type tuiData struct {
 	LimitsHit        int
 }
 
-type dashboardLoadedMsg tuiData
-type statsLoadedMsg tuiData
+type dashboardLoadedMsg struct {
+	RequestID uint64
+	Data      tuiData
+}
+
+type statsLoadedMsg struct {
+	RequestID uint64
+	Data      tuiData
+}
 type secondTickMsg time.Time
 type splashDoneMsg struct{}
 type flushDoneMsg struct{}
@@ -133,6 +140,15 @@ type Model struct {
 	clock        time.Time
 	daemonActive bool
 	refreshing   bool
+
+	// Request identity for the asynchronous loads: Bubble Tea runs commands
+	// concurrently, so a slow older result can arrive after a newer one. Each
+	// load carries the request ID it was issued with, and only results at
+	// least as new as the newest issued request are applied.
+	dashboardRequest uint64
+	dashboardApplied uint64
+	statsRequest     uint64
+	statsApplied     uint64
 
 	dashboard            tuiData
 	stats                tuiData
@@ -205,13 +221,13 @@ func NewModel() Model {
 	}
 }
 
-func (m Model) Init() tea.Cmd {
+func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
 		secondTick(),
 		tea.Tick(1500*time.Millisecond, func(time.Time) tea.Msg { return splashDoneMsg{} }),
 		m.daemonStatusCmd(),
-		loadDashboard(),
-		loadStats(m.statsRange, m.statsCustomFrom, m.statsCustomTo),
+		m.beginDashboardLoad(),
+		m.beginStatsLoad(),
 	)
 }
 
@@ -241,7 +257,7 @@ func stopDaemonCmd() tea.Cmd {
 	}
 }
 
-func loadDashboard() tea.Cmd {
+func loadDashboard(requestID uint64) tea.Cmd {
 	return func() tea.Msg {
 		// A timer started while the daemon was stopped would otherwise never
 		// finish; the periodic refresh completes it from the TUI. While the
@@ -250,15 +266,57 @@ func loadDashboard() tea.Cmd {
 		// install so another user's daemon cannot mask a stopped one.
 		core.CheckPomodoroCompletion()
 		today := storage.Today()
-		return dashboardLoadedMsg(readTUIData(today, today, 7, true))
+		return dashboardLoadedMsg{RequestID: requestID, Data: readTUIData(today, today, 7, true)}
 	}
 }
 
-func loadStats(rangeIndex int, from, to string) tea.Cmd {
+func loadStats(requestID uint64, rangeIndex int, from, to string) tea.Cmd {
 	return func() tea.Msg {
 		start, end, historyDays := statsRangeDates(rangeIndex, from, to, time.Now())
-		return statsLoadedMsg(readTUIData(start, end, historyDays, false))
+		return statsLoadedMsg{RequestID: requestID, Data: readTUIData(start, end, historyDays, false)}
 	}
+}
+
+// beginDashboardLoad reserves the next dashboard request ID and returns its
+// load command. Results carry the ID back, so a result that a newer request
+// has superseded cannot overwrite fresher data.
+func (m *Model) beginDashboardLoad() tea.Cmd {
+	m.dashboardRequest++
+	m.refreshing = true
+	return loadDashboard(m.dashboardRequest)
+}
+
+func (m *Model) beginStatsLoad() tea.Cmd {
+	m.statsRequest++
+	m.refreshing = true
+	return loadStats(m.statsRequest, m.statsRange, m.statsCustomFrom, m.statsCustomTo)
+}
+
+// acceptDashboardLoad applies the identity bookkeeping for a completed
+// dashboard load. It reports false for a stale result, which the caller must
+// drop, and keeps the refresh spinner up until both streams have caught up.
+func (m *Model) acceptDashboardLoad(requestID uint64) bool {
+	if requestID < m.dashboardRequest {
+		return false
+	}
+	m.dashboardRequest = requestID
+	m.dashboardApplied = requestID
+	m.syncRefreshing()
+	return true
+}
+
+func (m *Model) acceptStatsLoad(requestID uint64) bool {
+	if requestID < m.statsRequest {
+		return false
+	}
+	m.statsRequest = requestID
+	m.statsApplied = requestID
+	m.syncRefreshing()
+	return true
+}
+
+func (m *Model) syncRefreshing() {
+	m.refreshing = m.dashboardApplied < m.dashboardRequest || m.statsApplied < m.statsRequest
 }
 
 func statsRangeDates(rangeIndex int, customFrom, customTo string, now time.Time) (string, string, int) {
@@ -538,7 +596,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.splash = false
 	case flushDoneMsg:
 		m.noteRefresh()
-		cmds = append(cmds, m.loadStatsCmd(), loadDashboard())
+		cmds = append(cmds, m.beginStatsLoad(), m.beginDashboardLoad())
 	case secondTickMsg:
 		m.clock = time.Time(msg)
 		m.splashFrame++
@@ -559,7 +617,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			isEditing := m.limitForm.Visible || m.settingsAddingBrowser || m.settingsAddingWhitelist
 			if !isEditing {
 				m.refreshing = true
-				cmds = append(cmds, loadDashboard(), loadStats(m.statsRange, m.statsCustomFrom, m.statsCustomTo))
+				cmds = append(cmds, m.beginDashboardLoad(), m.beginStatsLoad())
 			}
 		}
 	case daemonStatusMsg:
@@ -604,18 +662,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		cmds = append(cmds, m.daemonStatusCmd())
 	case dashboardLoadedMsg:
-		m.dashboard = tuiData(msg)
+		if !m.acceptDashboardLoad(msg.RequestID) {
+			break
+		}
+		m.dashboard = msg.Data
 		m.dashSelected = min(m.dashSelected, max(0, len(m.dashboard.Apps)-1))
 		m.limitsSelected = min(m.limitsSelected, max(0, len(m.limitRows())-1))
-		m.refreshing = false
 	case statsLoadedMsg:
-		m.stats = tuiData(msg)
+		if !m.acceptStatsLoad(msg.RequestID) {
+			break
+		}
+		m.stats = msg.Data
 		m.sortedAppsCache = nil
 		m.statsSelected = min(m.statsSelected, max(0, len(m.stats.Apps)-1))
 		m.browserSelected = min(m.browserSelected, max(0, len(m.stats.Browsers)-1))
 		m.statsUsageOffset = min(m.statsUsageOffset, max(0, len(m.stats.Apps)-1))
 		m.statsBrowserOffset = min(m.statsBrowserOffset, max(0, len(m.stats.Browsers)-1))
-		m.refreshing = false
 	case tea.KeyMsg:
 		if m.splash {
 			if msg.String() == "ctrl+c" || msg.String() == "q" {
@@ -696,8 +758,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.activeTab = n - 1
 		m.panelFocus = 0
 		if m.activeTab == tabStats {
-			m.refreshing = true
-			return m, m.loadStatsCmd()
+			return m, m.beginStatsLoad()
 		}
 		return m, nil
 	case "tab":
@@ -931,10 +992,14 @@ func (m *Model) renderHeader() string {
 }
 
 func (m *Model) renderTabs(topRow int) string {
+	// The bar is drawn before the first WindowSizeMsg can arrive (and on a
+	// zero-width resize), so every repeat below must tolerate a tiny width.
+	width := max(0, m.width)
+
 	var labels []string
 	var underlines []string
 
-	collapseNames := m.width < 80
+	collapseNames := width < 80
 
 	var barWidth int
 	var tabWidths []int
@@ -964,7 +1029,7 @@ func (m *Model) renderTabs(topRow int) string {
 	underlineLine := strings.Join(underlines, "   ")
 	tabWidth := lipgloss.Width(labelLine)
 
-	inner := m.width - 4
+	inner := max(0, width-4)
 	leftMargin := (inner - tabWidth) / 2
 	if leftMargin < 0 {
 		leftMargin = 0
@@ -977,10 +1042,10 @@ func (m *Model) renderTabs(topRow int) string {
 	centeredUnderline += strings.Repeat(" ", max(0, inner-lipgloss.Width(centeredUnderline)))
 
 	edge := lipgloss.NewStyle().Foreground(cMuted)
-	top := edge.Render("╭" + strings.Repeat("─", m.width-2) + "╮")
+	top := edge.Render("╭" + strings.Repeat("─", max(0, width-2)) + "╮")
 	mid1 := edge.Render("│ ") + centeredLabel + edge.Render(" │")
 	mid2 := edge.Render("│ ") + centeredUnderline + edge.Render(" │")
-	bottom := edge.Render("╰" + strings.Repeat("─", m.width-2) + "╯")
+	bottom := edge.Render("╰" + strings.Repeat("─", max(0, width-2)) + "╯")
 
 	bar := lipgloss.JoinVertical(lipgloss.Left, top, mid1, mid2, bottom)
 
@@ -1036,16 +1101,25 @@ func (m Model) renderModal() string {
 		return panelWithHover(m.modal.Title, "", width, wrapModalText(m.modal.Message, width-4)+"\n\nEnter confirms; Esc cancels.", true, false)
 	}
 
+	const modalWidth = 44
+	const inputWidth = 16
+	messageWidth := modalWidth - 2 - 3 // inner width minus the warning prefix
+	messageLines := strings.Split(wrapModalText(m.modal.Message, messageWidth), "\n")
 	msg := []string{
 		"",
-		amberStyle.Render("⚠  ") + m.modal.Message,
+		amberStyle.Render("⚠  ") + messageLines[0],
+	}
+	for _, line := range messageLines[1:] {
+		msg = append(msg, "   "+line)
+	}
+	msg = append(msg,
 		"",
-		`Type "` + m.modal.Required + `" to confirm:`,
-		"[ " + padRight(m.modal.Input, 16) + " ]",
+		`Type "`+m.modal.Required+`" to confirm:`,
+		"[ "+padRight(tailCells(m.modal.Input, inputWidth), inputWidth)+" ]",
 		"",
 		center(buttonStyle.Render("[ CANCEL ]")+"   "+redStyle.Bold(true).Render("[ CONFIRM ]"), 40),
-	}
-	return panelWithHover("CONFIRM", "", 44, strings.Join(msg, "\n"), true, false)
+	)
+	return panelWithHover("CONFIRM", "", modalWidth, strings.Join(msg, "\n"), true, false)
 }
 
 func (m Model) overlay(base, modalView string) string {
@@ -1262,7 +1336,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (Model, tea.Cmd) {
 					m.hoveredPanel = -1
 					if idx == tabStats {
 						m.refreshing = true
-						cmd = m.loadStatsCmd()
+						cmd = m.beginStatsLoad()
 					}
 				}
 			} else if hoveredRegion.Kind == "panel" {
@@ -1276,7 +1350,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (Model, tea.Cmd) {
 					if _, err := fmt.Sscanf(hoveredRegion.ID, "range-%d", &idx); err == nil {
 						m.statsRange = idx
 						m.refreshing = true
-						cmd = m.loadStatsCmd()
+						cmd = m.beginStatsLoad()
 					}
 				} else if strings.HasPrefix(hoveredRegion.ID, "focus-btn-") {
 					var idx int

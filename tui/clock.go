@@ -154,7 +154,7 @@ func (m *Model) handleRPCResult(msg daemonRPCMsg) tea.Cmd {
 		if result.Warning != "" {
 			m.addToast(result.Warning, toastWarning)
 		}
-		return tea.Batch(m.daemonStatusCmd(), loadDashboard(), m.loadStatsCmd())
+		return tea.Batch(m.daemonStatusCmd(), m.beginDashboardLoad(), m.beginStatsLoad())
 	}
 	if msg.request.Command == "retention-preview" {
 		if err := json.Unmarshal(response.Data, &m.retentionPreview); err != nil {

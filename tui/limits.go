@@ -66,7 +66,7 @@ func (m *Model) handleLimitsKey(key string) (Model, tea.Cmd) {
 				}
 				m.addToast("Limit saved for "+m.limitForm.App, toastSuccess)
 				m.limitForm = limitForm{}
-				return *m, loadDashboard()
+				return *m, m.beginDashboardLoad()
 			}
 			m.addToast("App and limit are required", toastError)
 		default:
@@ -120,7 +120,7 @@ func (m *Model) handleLimitsKey(key string) (Model, tea.Cmd) {
 				return *m, nil
 			}
 			m.addToast("Limit deleted for "+appName, toastWarning)
-			return *m, loadDashboard()
+			return *m, m.beginDashboardLoad()
 		}
 	}
 	return *m, nil

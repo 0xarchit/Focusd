@@ -131,3 +131,50 @@ func TestExportUsageSelectsRangeAndAppliesDisplayOverride(t *testing.T) {
 		t.Fatalf("selected export rows = %#v", stats)
 	}
 }
+
+// The default destination must follow the real Downloads known folder, which
+// users can relocate, not just %USERPROFILE%\Downloads.
+func TestExportPathUsesResolvedDownloadsFolder(t *testing.T) {
+	original := downloadsDir
+	t.Cleanup(func() { downloadsDir = original })
+	relocated := t.TempDir()
+	downloadsDir = func() (string, error) { return relocated, nil }
+
+	path, err := exportPath(ExportOptions{Format: ExportCSV})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(relocated, "focusd_export.csv"); path != want {
+		t.Fatalf("exportPath = %q; want %q", path, want)
+	}
+}
+
+func TestExportPathPropagatesDownloadsResolutionError(t *testing.T) {
+	original := downloadsDir
+	t.Cleanup(func() { downloadsDir = original })
+	downloadsDir = func() (string, error) { return "", errors.New("shell unavailable") }
+
+	if _, err := exportPath(ExportOptions{Format: ExportJSON}); err == nil || !strings.Contains(err.Error(), "shell unavailable") {
+		t.Fatalf("exportPath error = %v; want the resolver error", err)
+	}
+}
+
+func TestResolveDownloadsDirPrefersKnownFolder(t *testing.T) {
+	known := `D:\Relocated\Downloads`
+	got, err := resolveDownloadsDir(func() (string, error) { return known, nil }, `C:\Users\test`)
+	if err != nil || got != known {
+		t.Fatalf("resolveDownloadsDir = %q, %v; want %q", got, err, known)
+	}
+}
+
+func TestResolveDownloadsDirFallsBackToProfile(t *testing.T) {
+	profile := `C:\Users\test`
+	want := filepath.Join(profile, "Downloads")
+	got, err := resolveDownloadsDir(func() (string, error) { return "", errors.New("no known folder") }, profile)
+	if err != nil || got != want {
+		t.Fatalf("resolveDownloadsDir = %q, %v; want %q", got, err, want)
+	}
+	if _, err := resolveDownloadsDir(func() (string, error) { return "", errors.New("no known folder") }, ""); err == nil {
+		t.Fatal("an empty USERPROFILE was accepted when the known folder failed")
+	}
+}

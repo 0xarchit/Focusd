@@ -14,6 +14,8 @@ import (
 
 	"focusd/storage"
 	"focusd/system"
+
+	"golang.org/x/sys/windows"
 )
 
 // ExportFormat identifies the supported usage file representation.
@@ -72,16 +74,39 @@ func exportPath(options ExportOptions) (string, error) {
 	}
 	path := options.Destination
 	if path == "" {
-		profile := os.Getenv("USERPROFILE")
-		if profile == "" {
-			return "", fmt.Errorf("USERPROFILE not set")
+		dir, err := downloadsDir()
+		if err != nil {
+			return "", err
 		}
-		path = filepath.Join(profile, "Downloads", "focusd_export."+string(options.Format))
+		path = filepath.Join(dir, "focusd_export."+string(options.Format))
 	}
 	if !strings.EqualFold(filepath.Ext(path), "."+string(options.Format)) {
 		return "", fmt.Errorf("export extension must match %s format", options.Format)
 	}
 	return filepath.Abs(path)
+}
+
+// downloadsDir resolves the default export directory. It is a variable so the
+// relocated-Downloads case can be unit tested without touching the real shell.
+var downloadsDir = func() (string, error) {
+	return resolveDownloadsDir(knownDownloadsPath, os.Getenv("USERPROFILE"))
+}
+
+// knownDownloadsPath asks the shell for the real Downloads known folder. Users
+// can relocate it (for example to another drive), so joining
+// %USERPROFILE%\Downloads is only a fallback.
+func knownDownloadsPath() (string, error) {
+	return windows.KnownFolderPath(windows.FOLDERID_Downloads, 0)
+}
+
+func resolveDownloadsDir(known func() (string, error), profile string) (string, error) {
+	if path, err := known(); err == nil && path != "" {
+		return path, nil
+	}
+	if profile == "" {
+		return "", fmt.Errorf("USERPROFILE not set")
+	}
+	return filepath.Join(profile, "Downloads"), nil
 }
 
 func writeUsage(w io.Writer, format ExportFormat, stats []storage.AppDailyStat) error {

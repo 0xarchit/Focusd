@@ -1,8 +1,10 @@
 package system
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/windows/registry"
@@ -33,5 +35,64 @@ func TestEnsureToastAppIDWritesRegistration(t *testing.T) {
 	icon, _, err := key.GetStringValue("IconUri")
 	if err != nil || icon != `C:\focusd-toast.png` {
 		t.Errorf("IconUri = %q (err %v); want %q", icon, err, `C:\focusd-toast.png`)
+	}
+}
+
+// The legacy startup shortcut used to be deleted before the Run value was
+// written, so a failed registry write left no autostart at all. The shortcut
+// must survive a failed write.
+func TestEnableAutoStartKeepsLegacyShortcutWhenRegistryWriteFails(t *testing.T) {
+	link := filepath.Join(t.TempDir(), startupShortcutName)
+	if err := os.WriteFile(link, []byte("legacy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeErr := errors.New("registry write failed")
+	removed := false
+	err := enableAutoStart(link, func() error { return writeErr }, func(path string) error {
+		removed = true
+		return os.Remove(path)
+	})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("enableAutoStart error = %v; want %v", err, writeErr)
+	}
+	if removed {
+		t.Error("the startup shortcut was removed even though the registry write failed")
+	}
+	if _, statErr := os.Stat(link); statErr != nil {
+		t.Errorf("legacy startup shortcut is gone after a failed registry write: %v", statErr)
+	}
+}
+
+// On success the Run value is written first and only then the shortcut is
+// removed, so there is never a window with no autostart.
+func TestEnableAutoStartRemovesShortcutAfterRegistryWrite(t *testing.T) {
+	var order []string
+	err := enableAutoStart(`C:\fake\Focus Daemon.lnk`,
+		func() error { order = append(order, "registry"); return nil },
+		func(string) error { order = append(order, "shortcut"); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 2 || order[0] != "registry" || order[1] != "shortcut" {
+		t.Fatalf("operations ran in order %v; want registry before shortcut", order)
+	}
+}
+
+func TestEnableAutoStartReportsShortcutRemovalFailure(t *testing.T) {
+	shortcutErr := errors.New("shortcut locked")
+	err := enableAutoStart(`C:\fake\Focus Daemon.lnk`,
+		func() error { return nil },
+		func(string) error { return shortcutErr })
+	if !errors.Is(err, shortcutErr) {
+		t.Fatalf("enableAutoStart error = %v; want %v", err, shortcutErr)
+	}
+}
+
+func TestEnableAutoStartToleratesMissingShortcut(t *testing.T) {
+	err := enableAutoStart(`C:\fake\Focus Daemon.lnk`,
+		func() error { return nil },
+		func(string) error { return os.ErrNotExist })
+	if err != nil {
+		t.Fatalf("a missing legacy shortcut was treated as an error: %v", err)
 	}
 }

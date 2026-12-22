@@ -148,7 +148,7 @@ func (m Model) handleSettingsEditor(msg tea.KeyMsg) (Model, tea.Cmd) {
 		}
 		m.settingsEditor = ""
 		m.addToast("Display label saved", toastSuccess)
-		return m, tea.Batch(loadDashboard(), m.loadStatsCmd())
+		return m, tea.Batch(m.beginDashboardLoad(), m.beginStatsLoad())
 	default:
 		if msg.Type == tea.KeyRunes && !msg.Alt {
 			if m.settingsEditorField == 0 {
