@@ -231,7 +231,7 @@ func BackupTrackingDatabase() (string, error) {
 func snapshotDatabase(dest string) (string, error) {
 	const stagePattern = ".focusd-snapshot-*.tmp"
 	dir := filepath.Dir(dest)
-	abandoned, err := listBackupsNewestFirst(filepath.Join(dir, stagePattern), "")
+	abandoned, err := listBackupFiles(filepath.Join(dir, stagePattern))
 	if err != nil {
 		return "", err
 	}
@@ -440,7 +440,7 @@ func Migrate() error {
 	}
 
 	// Only a run that actually changed the schema may promote its snapshot to
-	// be the single recovery point; older attempts are superseded. A run that
+	// be the recovery point for the same rollback schema. A run that
 	// found the work already done must never prune: its snapshot may already
 	// have the new schema, and the copy it would delete is the only
 	// pre-migration recovery point. A failure above returns before this point

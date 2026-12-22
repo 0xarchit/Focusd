@@ -1,50 +1,104 @@
 package storage
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
-	"time"
 )
 
 // Backup lifecycle:
 //   - A migration writes a verified pre-migration copy next to the database
 //     (focusd.db.<id>.pre-v3). Only a run that actually changed the schema may
-//     keep its copy as the single recovery point and delete older attempts;
-//     before deleting anything that copy must still be shown to predate the
-//     migration. A run that found the work already done deletes nothing - it
-//     releases its own snapshot only when that snapshot is provably current -
-//     and a failed migration deletes nothing either, because its copy may be
-//     the only recovery point.
+//     replace earlier snapshots of the same rollback schema. Snapshots for
+//     different or unreadable schemas remain available. A run that found the
+//     work already done releases only its own provably current snapshot. A
+//     failed migration keeps its copy because it may be the only recovery point.
 //   - A history reset writes backups/focusd-<id>.db. Only snapshots referenced
 //     by committed reset receipts count toward the resetBackupLimit. An
 //     interrupted attempt cannot evict an earlier recovery point.
 const resetBackupLimit = 2
 
-// migrationBackupLimit keeps exactly the backup written by the migration that
-// just committed.
-const migrationBackupLimit = 1
-
-// promoteMigrationBackup makes keep the single pre-migration recovery point
-// after this process changed the schema. Nothing is deleted unless keep is
-// itself shown to be a pre-change copy: a snapshot taken after another process
-// finished the migration already has the new schema, and pruning the older
-// copies while pinning it would destroy the only recovery point. When the
-// shape cannot be read, the backups are kept as well - a recovery copy is
-// worth more than a tidy directory.
+// promoteMigrationBackup keeps the verified pre-change snapshot and replaces
+// only snapshots compatible with its rollback target.
 func promoteMigrationBackup(keep string) error {
 	if keep == "" {
 		return nil
 	}
-	preChange, err := backupNeedsMigration(keep)
+	dbPath, err := GetDBPath()
 	if err != nil {
 		return err
 	}
-	if !preChange {
-		return nil
+	lock, err := lockBackupPrune(dbPath)
+	if err != nil {
+		return err
 	}
-	return pruneMigrationBackups(keep)
+	defer lock.Close()
+
+	keep = filepath.Clean(keep)
+	paths, err := listBackupFiles(dbPath + ".*" + migrationBackupSuffix)
+	if err != nil || !slices.Contains(paths, keep) {
+		return err
+	}
+	preChange, err := backupNeedsMigration(keep)
+	if err != nil || !preChange {
+		return err
+	}
+	target, err := readRollbackSchema(keep)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if path == keep {
+			continue
+		}
+		other, err := readRollbackSchema(path)
+		if err != nil || other.version != target.version || !slices.Equal(other.objects, target.objects) {
+			continue
+		}
+		if err := removeBackup(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type rollbackSchema struct {
+	version sql.NullString
+	objects []struct{ kind, name, definition string }
+}
+
+// Exact schema definitions are a conservative compatibility check. In
+// particular, a snapshot taken between the v3 identity rebuild and the v4
+// checkpoint migration cannot substitute for the original legacy tables.
+func readRollbackSchema(path string) (rollbackSchema, error) {
+	var schema rollbackSchema
+	backup, err := sql.Open("sqlite", readOnlyURI(path))
+	if err != nil {
+		return schema, err
+	}
+	defer backup.Close()
+
+	err = backup.QueryRow(`SELECT value FROM config WHERE key = ?`, schemaVersionKey).Scan(&schema.version)
+	if err != nil && err != sql.ErrNoRows {
+		return schema, err
+	}
+	rows, err := backup.Query(`SELECT type, name, sql FROM sqlite_schema
+		WHERE name NOT GLOB 'sqlite_*' AND sql IS NOT NULL ORDER BY type, name`)
+	if err != nil {
+		return schema, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var object struct{ kind, name, definition string }
+		if err := rows.Scan(&object.kind, &object.name, &object.definition); err != nil {
+			return schema, err
+		}
+		schema.objects = append(schema.objects, object)
+	}
+	return schema, rows.Err()
 }
 
 // releaseNoOpSnapshot removes the snapshot this process took even though it
@@ -78,20 +132,6 @@ func releaseNoOpSnapshot(path string) error {
 	return removeBackup(path)
 }
 
-// pruneMigrationBackups deletes every pre-migration backup except keep. keep
-// must be the verified backup written by the migration that just committed; an
-// empty keep is a no-op so nothing is ever deleted without a newer copy.
-func pruneMigrationBackups(keep string) error {
-	if keep == "" {
-		return nil
-	}
-	dbPath, err := GetDBPath()
-	if err != nil {
-		return err
-	}
-	return pruneBackupFiles(dbPath+".*"+migrationBackupSuffix, keep, migrationBackupLimit)
-}
-
 // pruneResetBackups rotates the recovery points of committed history wipes.
 func pruneResetBackups(keep string) error {
 	dir, err := getDataDir()
@@ -108,8 +148,9 @@ func pruneResetBackups(keep string) error {
 	}
 	defer lock.Close()
 
-	paths, err := listBackupsNewestFirst(filepath.Join(dir, "backups", "focusd-*.db"), keep)
-	if err != nil || !containsBackup(paths, keep) {
+	keep = filepath.Clean(keep)
+	paths, err := listBackupFiles(filepath.Join(dir, "backups", "focusd-*.db"))
+	if err != nil || !slices.Contains(paths, keep) {
 		return err
 	}
 	rows, err := db.Query(`SELECT value FROM config WHERE key GLOB 'reset_result:*'`)
@@ -117,7 +158,7 @@ func pruneResetBackups(keep string) error {
 		return err
 	}
 	defer rows.Close()
-	committed := make(map[string]bool, len(paths))
+	committed := make(map[string]uint64, len(paths))
 	for rows.Next() {
 		var receipt string
 		if err := rows.Scan(&receipt); err != nil {
@@ -128,69 +169,24 @@ func pruneResetBackups(keep string) error {
 			return err
 		}
 		if result.Generation != 0 && result.BackupPath != "" {
-			committed[filepath.Clean(result.BackupPath)] = true
+			committed[filepath.Clean(result.BackupPath)] = result.Generation
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !committed[filepath.Clean(keep)] {
+	if committed[keep] == 0 {
 		return nil
 	}
-	retained := 0
-	for _, path := range paths {
-		if !committed[filepath.Clean(path)] {
-			continue
-		}
-		retained++
-		if retained > resetBackupLimit {
-			if err := removeBackup(path); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
 
-// pruneBackupFiles keeps the newest limit files matching pattern and removes
-// the rest. keep is pinned to the front, so a coarse file timestamp can never
-// make the copy that was just verified look older than a stale one.
-//
-// The whole list-decide-delete sequence runs under a cross-process lock.
-// Concurrent migrations each hold a snapshot and would otherwise be able to
-// list the same directory and delete the other's copy while pinning their
-// own. Under the lock the directory is listed again, so the decision is made
-// from what is actually on disk.
-func pruneBackupFiles(pattern, keep string, limit int) error {
-	if limit < 1 {
-		limit = 1
-	}
-	dbPath, err := GetDBPath()
-	if err != nil {
-		return err
-	}
-	lock, err := lockBackupPrune(dbPath)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-
-	paths, err := listBackupsNewestFirst(pattern, keep)
-	if err != nil {
-		return err
-	}
-	// Never delete the only file, and never the first entry: keep when it
-	// still exists (it was just verified), otherwise the newest copy.
-	if len(paths) <= limit {
+	// Committed generations reflect wipe order even after a clock correction.
+	// Exclude interrupted attempts that never published a reset receipt.
+	paths = slices.DeleteFunc(paths, func(path string) bool { return committed[path] == 0 })
+	sort.SliceStable(paths, func(i, j int) bool { return committed[paths[i]] > committed[paths[j]] })
+	if len(paths) <= resetBackupLimit {
 		return nil
 	}
-	if keep != "" && !containsBackup(paths, keep) {
-		// Another process already pruned the copy this run verified, keeping
-		// its own. Do not delete a recovery point based on a decision that was
-		// made before that happened.
-		return nil
-	}
-	for _, path := range paths[limit:] {
+	for _, path := range paths[resetBackupLimit:] {
 		if err := removeBackup(path); err != nil {
 			return err
 		}
@@ -198,19 +194,8 @@ func pruneBackupFiles(pattern, keep string, limit int) error {
 	return nil
 }
 
-func containsBackup(paths []string, want string) bool {
-	want = filepath.Clean(want)
-	for _, path := range paths {
-		if filepath.Clean(path) == want {
-			return true
-		}
-	}
-	return false
-}
-
-// listBackupsNewestFirst returns the existing files matching pattern, newest
-// first. keep, when non-empty, is always placed first no matter its timestamp.
-func listBackupsNewestFirst(pattern, keep string) ([]string, error) {
+// listBackupFiles applies the pattern to filenames inside a literal directory.
+func listBackupFiles(pattern string) ([]string, error) {
 	dir, namePattern := filepath.Split(pattern)
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
@@ -219,45 +204,15 @@ func listBackupsNewestFirst(pattern, keep string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	type backup struct {
-		path string
-		mod  time.Time
-	}
-	backups := make([]backup, 0, len(entries))
+	var paths []string
 	for _, entry := range entries {
 		matches, err := filepath.Match(namePattern, entry.Name())
 		if err != nil {
 			return nil, err
 		}
-		if !matches || !entry.Type().IsRegular() {
-			continue
+		if matches && entry.Type().IsRegular() {
+			paths = append(paths, filepath.Join(dir, entry.Name()))
 		}
-		info, err := entry.Info()
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		backups = append(backups, backup{filepath.Join(dir, entry.Name()), info.ModTime()})
-	}
-	if keep != "" {
-		keep = filepath.Clean(keep)
-	}
-	sort.Slice(backups, func(i, j int) bool {
-		iKeep := keep != "" && filepath.Clean(backups[i].path) == keep
-		jKeep := keep != "" && filepath.Clean(backups[j].path) == keep
-		if iKeep != jKeep {
-			return iKeep
-		}
-		if !backups[i].mod.Equal(backups[j].mod) {
-			return backups[i].mod.After(backups[j].mod)
-		}
-		return backups[i].path < backups[j].path
-	})
-	paths := make([]string, len(backups))
-	for i, b := range backups {
-		paths[i] = b.path
 	}
 	return paths, nil
 }
@@ -287,11 +242,11 @@ func RetainedBackupCount() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	migration, err := listBackupsNewestFirst(dbPath+".*"+migrationBackupSuffix, "")
+	migration, err := listBackupFiles(dbPath + ".*" + migrationBackupSuffix)
 	if err != nil {
 		return 0, err
 	}
-	reset, err := listBackupsNewestFirst(filepath.Join(dir, "backups", "focusd-*.db"), "")
+	reset, err := listBackupFiles(filepath.Join(dir, "backups", "focusd-*.db"))
 	if err != nil {
 		return 0, err
 	}

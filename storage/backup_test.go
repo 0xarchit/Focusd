@@ -2,10 +2,12 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -30,18 +32,18 @@ func migrationBackups(dir string) []string {
 }
 
 // TestMigrateSuccessPrunesOlderBackups pins the success path: once a migration
-// commits, only its verified backup survives; the copies from earlier
-// attempts are deleted.
+// commits, its verified backup supersedes earlier copies of the same schema.
 func TestMigrateSuccessPrunesOlderBackups(t *testing.T) {
 	dir := setupStorageEnv(t)
 	createLegacySchema(t)
 	seedLegacyRows(t)
 
-	now := time.Now()
 	var stale []string
-	for i := 0; i < 3; i++ {
-		path := filepath.Join(dir, "focusd", fmt.Sprintf("focusd.db.%032x.pre-v3", i+1))
-		writeBackupFixture(t, path, now.Add(-time.Duration(i+1)*time.Hour))
+	for range 3 {
+		path, err := backupDatabaseFile()
+		if err != nil {
+			t.Fatal(err)
+		}
 		stale = append(stale, path)
 	}
 
@@ -70,6 +72,79 @@ func TestMigrateSuccessPrunesOlderBackups(t *testing.T) {
 	var result string
 	if err := check.QueryRow(`PRAGMA integrity_check`).Scan(&result); err != nil || result != "ok" {
 		t.Errorf("kept backup integrity = %q, %v; want ok", result, err)
+	}
+}
+
+func TestMigrateFromV3KeepsLegacyRollbackCopy(t *testing.T) {
+	dir := setupStorageEnv(t)
+	createLegacySchema(t)
+	seedLegacyRows(t)
+	legacy, err := backupDatabaseFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(filepath.Dir(legacy), "focusd.db.unreadable.pre-v3")
+	writeBackupFixture(t, unreadable, time.Now())
+
+	// The previous release could commit v3 and fail in a separate v4
+	// transaction. Preserve its original rollback copy when retrying v4.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := runV3Migration(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := setSchemaVersion(3); err != nil {
+		t.Fatal(err)
+	}
+	v3, err := backupDatabaseFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v3Schema, err := readRollbackSchema(v3)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	matches := migrationBackups(dir)
+	if len(matches) != 3 {
+		t.Fatalf("want legacy, pre-v4, and unreadable backups, got %v", matches)
+	}
+	if _, err := os.Stat(v3); !os.IsNotExist(err) {
+		t.Fatalf("older pre-v4 copy survived rotation: %v", err)
+	}
+	if _, err := os.Stat(unreadable); err != nil {
+		t.Fatalf("unreadable backup disappeared: %v", err)
+	}
+	backup, err := sql.Open("sqlite", readOnlyURI(legacy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var count int
+	err = backup.QueryRow(`SELECT COUNT(*) FROM browsing_daily WHERE domain_or_title <> ''`).Scan(&count)
+	if err != nil || count == 0 {
+		t.Fatalf("legacy browsing history = %d, %v", count, err)
+	}
+	for _, path := range matches {
+		if path == legacy || path == unreadable {
+			continue
+		}
+		schema, err := readRollbackSchema(path)
+		if err != nil || !reflect.DeepEqual(schema, v3Schema) {
+			t.Fatalf("backup %s does not match the pre-v4 schema: %v", path, err)
+		}
+	}
+	if version, err := currentSchemaVersion(); err != nil || version != schemaVersion {
+		t.Fatalf("live schema version = %d, %v; want %d", version, err, schemaVersion)
 	}
 }
 
@@ -230,31 +305,49 @@ func TestRetainedBackupCount(t *testing.T) {
 	}
 }
 
-// TestBackupPruneAlwaysKeepsVerifiedCopy pins that the copy just verified wins
-// over timestamp ordering: even with the oldest mtime it is kept, together
-// with the newest other copy.
-func TestBackupPruneAlwaysKeepsVerifiedCopy(t *testing.T) {
-	dir := setupStorageEnv(t)
-	backupDir := filepath.Join(dir, "focusd", "backups")
-	now := time.Now()
-	keep := filepath.Join(backupDir, "focusd-keep.db")
-	old := filepath.Join(backupDir, "focusd-old.db")
-	newest := filepath.Join(backupDir, "focusd-newest.db")
-	writeBackupFixture(t, keep, now.Add(-3*time.Hour))
-	writeBackupFixture(t, old, now.Add(-2*time.Hour))
-	writeBackupFixture(t, newest, now.Add(-time.Hour))
-
-	if err := pruneBackupFiles(filepath.Join(backupDir, "focusd-*.db"), keep, resetBackupLimit); err != nil {
+func TestResetBackupsFollowCommittedGenerationAfterClockChange(t *testing.T) {
+	setupStorageEnv(t)
+	first, err := ResetTrackingData("first", true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(keep); err != nil {
-		t.Errorf("verified copy was pruned: %v", err)
+	sample := checkpointSession("between-resets", time.Now().Add(-time.Minute).Truncate(time.Second))
+	sample.Generation = first.Generation
+	if err := WriteCheckpoint([]*Session{sample}, nil); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(newest); err != nil {
-		t.Errorf("newest other copy was pruned: %v", err)
+	second, err := ResetTrackingData("second", true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Errorf("oldest copy survived the cap: %v", err)
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(first.BackupPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(second.BackupPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	third, err := ResetTrackingData("third", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.BackupPath); !os.IsNotExist(err) {
+		t.Errorf("backup from the first reset survived rotation: %v", err)
+	}
+	if _, err := os.Stat(third.BackupPath); err != nil {
+		t.Errorf("backup from the third reset was lost: %v", err)
+	}
+
+	backup, err := sql.Open("sqlite", readOnlyURI(second.BackupPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var count int
+	err = backup.QueryRow(`SELECT COUNT(*) FROM sessions WHERE session_id = ?`, sample.SessionID).Scan(&count)
+	if err != nil || count != 1 {
+		t.Fatalf("backup from the second reset lost its history: count = %d, err = %v", count, err)
 	}
 }
 
