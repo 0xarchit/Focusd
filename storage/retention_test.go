@@ -46,6 +46,29 @@ func TestResolveRetentionDays(t *testing.T) {
 	}
 }
 
+// TestConfiguredRetentionDays pins that the status accessor reports the
+// stored value and surfaces corruption instead of quietly using the default.
+func TestConfiguredRetentionDays(t *testing.T) {
+	setupStorageEnv(t)
+
+	days, err := ConfiguredRetentionDays()
+	if err != nil || days != DefaultRetentionDays {
+		t.Fatalf("unset = %d, %v; want default %d, nil", days, err, DefaultRetentionDays)
+	}
+	if err := SetRetentionDays(30); err != nil {
+		t.Fatalf("SetRetentionDays failed: %v", err)
+	}
+	if days, err = ConfiguredRetentionDays(); err != nil || days != 30 {
+		t.Errorf("configured = %d, %v; want 30, nil", days, err)
+	}
+	if err := SetConfig(configKeyRetentionDays, "banana"); err != nil {
+		t.Fatalf("SetConfig failed: %v", err)
+	}
+	if days, err = ConfiguredRetentionDays(); err == nil {
+		t.Errorf("corrupt value = %d, nil; want an error", days)
+	}
+}
+
 // TestEnforceRetentionSkipsOnCorruptValue pins L18: a corrupted value must be
 // treated like a read failure, never like the 7-day default.
 func TestEnforceRetentionSkipsOnCorruptValue(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -196,6 +197,108 @@ func TestRetentionStatusReportsHold(t *testing.T) {
 				t.Errorf("output %q contains %q", output, tc.notWant)
 			}
 		})
+	}
+}
+
+// TestRetentionStatusReportsConfiguredDays pins that a valid stored window is
+// shown as the active policy.
+func TestRetentionStatusReportsConfiguredDays(t *testing.T) {
+	appData := t.TempDir()
+	t.Setenv("APPDATA", appData)
+	storage.Close()
+	t.Cleanup(func() { storage.Close() })
+	if err := storage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SetRetentionDays(30); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	output, err := runValidationCLI(t, "retention-status", "", appData)
+	if err != nil {
+		t.Fatalf("retention status failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(output, "Data retention: 30 days") {
+		t.Errorf("output %q does not report the configured window", output)
+	}
+	if !strings.Contains(output, "automatically deleted") {
+		t.Errorf("output %q does not report automatic deletion", output)
+	}
+	if strings.Contains(output, "paused") {
+		t.Errorf("output %q reports a pause without a hold", output)
+	}
+}
+
+// TestRetentionStatusReportsCorruptSetting pins that a corrupt stored window
+// is reported as invalid and paused, never as the seven-day default with
+// automatic deletion claimed to be active.
+func TestRetentionStatusReportsCorruptSetting(t *testing.T) {
+	appData := t.TempDir()
+	t.Setenv("APPDATA", appData)
+	storage.Close()
+	t.Cleanup(func() { storage.Close() })
+	if err := storage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SetConfig("retention_days", "banana"); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	output, err := runValidationCLI(t, "retention-status", "", appData)
+	if err != nil {
+		t.Fatalf("retention status failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(output, "invalid") {
+		t.Errorf("output %q does not report the setting as invalid", output)
+	}
+	if !strings.Contains(output, "paused") {
+		t.Errorf("output %q does not report automatic deletion as paused", output)
+	}
+	if strings.Contains(output, "automatically deleted") {
+		t.Errorf("output %q claims automatic deletion is active", output)
+	}
+	if strings.Contains(output, "Data retention: 7 days") {
+		t.Errorf("output %q falls back to the default window", output)
+	}
+}
+
+// TestRetentionStatusReportsBackupFiles pins the scope note: automatic
+// deletion never touches migration or reset backups, so the status says how
+// many still hold history.
+func TestRetentionStatusReportsBackupFiles(t *testing.T) {
+	appData := t.TempDir()
+	t.Setenv("APPDATA", appData)
+	storage.Close()
+	t.Cleanup(func() { storage.Close() })
+	if err := storage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(appData, "focusd")
+	if err := os.MkdirAll(filepath.Join(dataDir, "backups"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "focusd.db."+strings.Repeat("a", 32)+".pre-v3"), []byte("backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "backups", "focusd-"+strings.Repeat("b", 32)+".db"), []byte("backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	output, err := runValidationCLI(t, "retention-status", "", appData)
+	if err != nil {
+		t.Fatalf("retention status failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(output, "Backup files retained outside the retention window: 2") {
+		t.Errorf("output %q does not count the retained backups", output)
 	}
 }
 

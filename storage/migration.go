@@ -175,6 +175,13 @@ func backupDatabaseFile() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Snapshot creation shares the prune lock, so a concurrent prune cannot
+	// delete this copy while it is being written and verified.
+	lock, err := lockBackupPrune(dbPath)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
 	return snapshotDatabase(dbPath + "." + id + migrationBackupSuffix)
 }
 
@@ -200,9 +207,20 @@ func BackupTrackingDatabase() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path, err := snapshotDatabase(filepath.Join(dir, "focusd-"+id+".db"))
+	dbPath, err := GetDBPath()
 	if err != nil {
 		return "", err
+	}
+	// Hold the prune lock while the snapshot is written and verified; it is
+	// released before pruning, which takes the same lock itself.
+	lock, err := lockBackupPrune(dbPath)
+	if err != nil {
+		return "", err
+	}
+	path, snapErr := snapshotDatabase(filepath.Join(dir, "focusd-"+id+".db"))
+	lock.Close()
+	if snapErr != nil {
+		return "", snapErr
 	}
 	if err := pruneResetBackups(path); err != nil {
 		log.Printf("WARN: could not prune older reset backups: %v", err)

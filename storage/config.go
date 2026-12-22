@@ -96,6 +96,14 @@ func GetRetentionDays() int {
 	return days
 }
 
+// ConfiguredRetentionDays reports the retention window that is actually
+// stored, and an error when the stored value is invalid. Unlike
+// GetRetentionDays it never substitutes the default: a status display must not
+// claim the default is in effect while enforcement refuses to prune.
+func ConfiguredRetentionDays() (int, error) {
+	return resolveRetentionDays()
+}
+
 // resolveRetentionDays reads the retention window and distinguishes "not set"
 // from "unreadable". A missing row means the default. A stored value that does
 // not parse or is out of range is an error, not the default: falling back to

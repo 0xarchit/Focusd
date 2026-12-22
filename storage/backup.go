@@ -51,15 +51,39 @@ func pruneResetBackups(keep string) error {
 // pruneBackupFiles keeps the newest limit files matching pattern and removes
 // the rest. keep is pinned to the front, so a coarse file timestamp can never
 // make the copy that was just verified look older than a stale one.
+//
+// The whole list-decide-delete sequence runs under a cross-process lock.
+// Concurrent migrations each hold a snapshot and would otherwise be able to
+// list the same directory and delete the other's copy while pinning their
+// own. Under the lock the directory is listed again, so the decision is made
+// from what is actually on disk.
 func pruneBackupFiles(pattern, keep string, limit int) error {
 	if limit < 1 {
 		limit = 1
 	}
+	dbPath, err := GetDBPath()
+	if err != nil {
+		return err
+	}
+	lock, err := lockBackupPrune(dbPath)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	paths, err := listBackupsNewestFirst(pattern, keep)
 	if err != nil {
 		return err
 	}
+	// Never delete the only file, and never the first entry: keep when it
+	// still exists (it was just verified), otherwise the newest copy.
 	if len(paths) <= limit {
+		return nil
+	}
+	if keep != "" && !containsBackup(paths, keep) {
+		// Another process already pruned the copy this run verified, keeping
+		// its own. Do not delete a recovery point based on a decision that was
+		// made before that happened.
 		return nil
 	}
 	for _, path := range paths[limit:] {
@@ -68,6 +92,16 @@ func pruneBackupFiles(pattern, keep string, limit int) error {
 		}
 	}
 	return nil
+}
+
+func containsBackup(paths []string, want string) bool {
+	want = filepath.Clean(want)
+	for _, path := range paths {
+		if filepath.Clean(path) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // listBackupsNewestFirst returns the existing files matching pattern, newest
@@ -127,4 +161,27 @@ func removeBackup(path string) error {
 		return err
 	}
 	return nil
+}
+
+// RetainedBackupCount reports how many migration and reset backups exist under
+// the data directory. Automatic retention only prunes the live database, so
+// these files can still hold history older than the retention window.
+func RetainedBackupCount() (int, error) {
+	dbPath, err := GetDBPath()
+	if err != nil {
+		return 0, err
+	}
+	dir, err := getDataDir()
+	if err != nil {
+		return 0, err
+	}
+	migration, err := listBackupsNewestFirst(dbPath+".*"+migrationBackupSuffix, "")
+	if err != nil {
+		return 0, err
+	}
+	reset, err := listBackupsNewestFirst(filepath.Join(dir, "backups", "focusd-*.db"), "")
+	if err != nil {
+		return 0, err
+	}
+	return len(migration) + len(reset), nil
 }

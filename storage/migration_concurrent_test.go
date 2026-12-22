@@ -225,4 +225,27 @@ func TestConcurrentInitOnLegacyDatabase(t *testing.T) {
 			t.Errorf("%s = %d; want %d", tc.query, count, tc.want)
 		}
 	}
+
+	// Both processes took a snapshot before one of them won the migration
+	// lock, and each prunes while pinning its own. Serialising that decision
+	// must leave exactly one recovery copy, not zero.
+	backups, err := filepath.Glob(filepath.Join(dir, "focusd", "focusd.db.*.pre-v3"))
+	if err != nil {
+		t.Fatalf("failed to list migration backups: %v", err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("migration backups after two concurrent migrations = %v; want exactly one", backups)
+	}
+	backup, err := sql.Open("sqlite", backups[0])
+	if err != nil {
+		t.Fatalf("failed to open the surviving backup: %v", err)
+	}
+	defer backup.Close()
+	var integrity string
+	if err := backup.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatalf("integrity check on the surviving backup failed: %v", err)
+	}
+	if integrity != "ok" {
+		t.Errorf("surviving backup integrity = %q; want ok", integrity)
+	}
 }

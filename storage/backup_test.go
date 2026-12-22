@@ -152,6 +152,23 @@ func TestResetBackupsAreCapped(t *testing.T) {
 	}
 }
 
+// TestRetainedBackupCount pins that the status count sees both kinds of backup
+// that automatic retention never touches.
+func TestRetainedBackupCount(t *testing.T) {
+	dir := setupStorageEnv(t)
+	now := time.Now()
+	writeBackupFixture(t, filepath.Join(dir, "focusd", "focusd.db."+strings.Repeat("a", 32)+".pre-v3"), now)
+	writeBackupFixture(t, filepath.Join(dir, "focusd", "backups", "focusd-"+strings.Repeat("b", 32)+".db"), now)
+
+	count, err := RetainedBackupCount()
+	if err != nil {
+		t.Fatalf("RetainedBackupCount failed: %v", err)
+	}
+	if count != 2 {
+		t.Errorf("RetainedBackupCount = %d; want 2", count)
+	}
+}
+
 // TestBackupPruneAlwaysKeepsVerifiedCopy pins that the copy just verified wins
 // over timestamp ordering: even with the oldest mtime it is kept, together
 // with the newest other copy.
