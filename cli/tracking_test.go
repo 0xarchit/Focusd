@@ -21,37 +21,15 @@ func noProbe(t *testing.T) func() coreapi.DaemonLiveness {
 	}
 }
 
-// TestStopDaemonRetriesBusy pins M3/L37: a busy reply means a reset is running,
-// so the stop is retried instead of killing the daemon mid-backup.
-func TestStopDaemonRetriesBusy(t *testing.T) {
-	clock := time.Unix(0, 0)
+func TestStopDaemonReportsBusyWithoutSchedulingAnotherStop(t *testing.T) {
 	calls := 0
-	call := func(coreapi.Request) (coreapi.Response, error) {
-		calls++
-		if calls < 3 {
-			return busyStop()
-		}
-		return coreapi.Response{OK: true}, nil
-	}
-	response, err := stopDaemon(call, noProbe(t), func() time.Time { return clock }, func(delay time.Duration) { clock = clock.Add(delay) })
-	if err != nil || !response.OK || calls != 3 {
-		t.Fatalf("response=%+v err=%v calls=%d; want success on the third attempt", response, err, calls)
-	}
-}
-
-// TestStopDaemonBoundsBusyRetries pins that a permanently busy daemon is
-// reported, not retried forever.
-func TestStopDaemonBoundsBusyRetries(t *testing.T) {
-	clock := time.Unix(0, 0)
-	calls := 0
-	call := func(coreapi.Request) (coreapi.Response, error) {
+	response, err := stopDaemon("original", func(coreapi.Request) (coreapi.Response, error) {
 		calls++
 		return busyStop()
-	}
-	_, err := stopDaemon(call, noProbe(t), func() time.Time { return clock }, func(delay time.Duration) { clock = clock.Add(delay) })
+	}, noProbe(t), time.Now, func(time.Duration) { t.Fatal("busy stop must not be retried") })
 	var rpcError *coreapi.RPCError
-	if !errors.As(err, &rpcError) || calls < 2 {
-		t.Fatalf("err=%v calls=%d; want the busy rejection after bounded retries", err, calls)
+	if !errors.As(err, &rpcError) || response.State != "busy" || calls != 1 {
+		t.Fatalf("response=%+v err=%v calls=%d; want a single busy rejection", response, err, calls)
 	}
 }
 
@@ -67,7 +45,7 @@ func TestStopDaemonDoesNotRetryFinalRejections(t *testing.T) {
 				response := coreapi.Response{State: state, Error: "unsaved activity may be lost"}
 				return response, &coreapi.RPCError{Response: response}
 			}
-			_, err := stopDaemon(call, noProbe(t), time.Now, func(time.Duration) { t.Fatal("a final rejection must not be retried") })
+			_, err := stopDaemon("original", call, noProbe(t), time.Now, func(time.Duration) { t.Fatal("a final rejection must not be retried") })
 			var rpcError *coreapi.RPCError
 			if !errors.As(err, &rpcError) || calls != 1 {
 				t.Fatalf("err=%v calls=%d", err, calls)
@@ -82,6 +60,7 @@ func TestStopDaemonDoesNotRetryFinalRejections(t *testing.T) {
 func TestStopDaemonReportsTransportErrorWhenGone(t *testing.T) {
 	transport := errors.New("dial tcp 127.0.0.1: connection refused")
 	_, err := stopDaemon(
+		"original",
 		func(coreapi.Request) (coreapi.Response, error) { return coreapi.Response{}, transport },
 		func() coreapi.DaemonLiveness { return coreapi.DaemonStopped },
 		time.Now,
@@ -107,7 +86,7 @@ func TestStopDaemonRetriesAfterClientTimeout(t *testing.T) {
 		}
 		return coreapi.Response{OK: true}, nil
 	}
-	response, err := stopDaemon(call, func() coreapi.DaemonLiveness { return coreapi.DaemonAlive }, func() time.Time { return clock }, func(delay time.Duration) { clock = clock.Add(delay) })
+	response, err := stopDaemon("original", call, func() coreapi.DaemonLiveness { return coreapi.DaemonAlive }, func() time.Time { return clock }, func(delay time.Duration) { clock = clock.Add(delay) })
 	if err != nil || !response.OK || calls != 2 {
 		t.Fatalf("response=%+v err=%v calls=%d; want the stop retried to success", response, err, calls)
 	}
@@ -120,6 +99,7 @@ func TestStopDaemonNeverKillsWhileDaemonAlive(t *testing.T) {
 	clock := time.Unix(0, 0)
 	timeout := errors.New("read IPC envelope: i/o timeout")
 	_, err := stopDaemon(
+		"original",
 		func(coreapi.Request) (coreapi.Response, error) { return coreapi.Response{}, timeout },
 		func() coreapi.DaemonLiveness { return coreapi.DaemonAlive },
 		func() time.Time { return clock },
@@ -148,6 +128,7 @@ func TestStopDaemonKeepsEarlierLivenessEvidence(t *testing.T) {
 		return coreapi.DaemonUnknown
 	}
 	_, err := stopDaemon(
+		"original",
 		func(coreapi.Request) (coreapi.Response, error) { return coreapi.Response{}, timeout },
 		probe,
 		func() time.Time { return clock },
@@ -165,12 +146,13 @@ func TestStopDaemonKeepsEarlierLivenessEvidence(t *testing.T) {
 }
 
 // TestStopDaemonReportsUnresponsiveOnlyWhenStateCheckFails pins that the
-// bounded fallback remains: no stop answer and no state confirmation for the
-// whole window is the one outcome that may justify a forced kill.
+// retry window remains bounded when neither the request nor the probe can
+// confirm the daemon's state.
 func TestStopDaemonReportsUnresponsiveOnlyWhenStateCheckFails(t *testing.T) {
 	clock := time.Unix(0, 0)
 	timeout := errors.New("read IPC envelope: i/o timeout")
 	_, err := stopDaemon(
+		"original",
 		func(coreapi.Request) (coreapi.Response, error) { return coreapi.Response{}, timeout },
 		func() coreapi.DaemonLiveness { return coreapi.DaemonUnknown },
 		func() time.Time { return clock },
@@ -178,5 +160,35 @@ func TestStopDaemonReportsUnresponsiveOnlyWhenStateCheckFails(t *testing.T) {
 	)
 	if !errors.Is(err, errDaemonUnresponsive) {
 		t.Fatalf("err=%v; want the unresponsive outcome after the bounded window", err)
+	}
+}
+
+func TestStopDaemonRetriesOnlyOriginalGeneration(t *testing.T) {
+	clock := time.Unix(0, 0)
+	published := "original"
+	calls := 0
+	_, err := stopDaemon(published, func(request coreapi.Request) (coreapi.Response, error) {
+		calls++
+		if request.Generation != "original" {
+			t.Fatalf("stop addressed to %q; want original generation", request.Generation)
+		}
+		if calls == 1 {
+			return coreapi.Response{}, errors.New("response lost")
+		}
+		if request.Generation == published {
+			t.Fatal("retry could stop the replacement daemon")
+		}
+		return coreapi.Response{}, errors.New("daemon generation changed")
+	}, func() coreapi.DaemonLiveness {
+		if published == "original" {
+			return coreapi.DaemonAlive
+		}
+		return coreapi.DaemonStopped
+	}, func() time.Time { return clock }, func(delay time.Duration) {
+		clock = clock.Add(delay)
+		published = "replacement"
+	})
+	if err == nil || calls != 2 {
+		t.Fatalf("stop result = %v after %d calls; want rejected retry", err, calls)
 	}
 }

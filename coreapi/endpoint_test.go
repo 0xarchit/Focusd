@@ -610,7 +610,7 @@ func TestRemoveEndpointKeepsReplacement(t *testing.T) {
 // are distinct outcomes.
 func TestProbeDaemonClassifiesDiscovery(t *testing.T) {
 	setupTempAppData(t)
-	if got := ProbeDaemon(); got != DaemonStopped {
+	if got := ProbeDaemon(""); got != DaemonStopped {
 		t.Fatalf("no discovery: got %v; want DaemonStopped", got)
 	}
 	endpoint := testEndpoint(t)
@@ -620,17 +620,17 @@ func TestProbeDaemonClassifiesDiscovery(t *testing.T) {
 	original := readEndpointOwner
 	t.Cleanup(func() { readEndpointOwner = original })
 	readEndpointOwner = func(int) (string, uint64, error) { return endpoint.ExePath, 1, nil }
-	if got := ProbeDaemon(); got != DaemonAlive {
+	if got := ProbeDaemon(""); got != DaemonAlive {
 		t.Fatalf("verified process: got %v; want DaemonAlive", got)
 	}
 	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errProcessExited }
-	if got := ProbeDaemon(); got != DaemonUnknown {
+	if got := ProbeDaemon(""); got != DaemonUnknown {
 		t.Fatalf("unverifiable discovery: got %v; want DaemonUnknown", got)
 	}
 	if err := RemoveEndpoint(endpoint.Generation); err != nil {
 		t.Fatal(err)
 	}
-	if got := ProbeDaemon(); got != DaemonStopped {
+	if got := ProbeDaemon(""); got != DaemonStopped {
 		t.Fatalf("after removal: got %v; want DaemonStopped", got)
 	}
 }
@@ -792,5 +792,16 @@ func TestCallCannotVerifyDaemonPreservesDiscovery(t *testing.T) {
 	}
 	if got, err := ReadEndpoint(); err != nil || got != endpoint {
 		t.Fatalf("discovery changed: %+v, %v", got, err)
+	}
+}
+
+func TestProbeDaemonDoesNotFollowReplacementGeneration(t *testing.T) {
+	setupTempAppData(t)
+	endpoint := testEndpoint(t)
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if got := ProbeDaemon("previous-generation"); got != DaemonStopped {
+		t.Fatalf("replacement generation reported as original daemon: %v", got)
 	}
 }

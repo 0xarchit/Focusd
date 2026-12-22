@@ -253,8 +253,10 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 		stop        coreapi.Response
 		exitsAt     time.Duration
 		wantRestart bool
+		wantManual  bool
 	}{
 		{name: "deferred stop outlives update timeout", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 4 * time.Second, wantRestart: true},
+		{name: "old daemon outlives recovery wait", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 2 * time.Minute, wantManual: true},
 		{name: "persistence failed while stopping", stop: coreapi.Response{State: "failed", Error: "checkpoint failed"}, exitsAt: time.Second, wantRestart: true},
 		{name: "guarded stop", stop: coreapi.Response{State: "guarded", Error: "clock unavailable"}, exitsAt: time.Second, wantRestart: true},
 		{name: "stop refused", stop: coreapi.Response{State: "busy", Error: "reset running"}},
@@ -293,7 +295,7 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 			updateNow = func() time.Time { return time.Unix(0, 0).Add(elapsed) }
 			updateWait = func(d time.Duration) { elapsed += d }
 			updateCount = func(_ string, gotDir string) (int, error) {
-				if gotDir != dir || !tc.wantRestart {
+				if gotDir != dir || !(tc.wantRestart || tc.wantManual) {
 					t.Fatalf("unexpected restart directory check: %s", gotDir)
 				}
 				if elapsed < tc.exitsAt {
@@ -312,8 +314,8 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 				events = append(events, "restart")
 				return nil
 			}
-			if err := performUpdate("3.1.1"); err == nil {
-				t.Fatal("update should abort")
+			if err := performUpdate("3.1.1"); err == nil || errors.Is(err, errTrackingNeedsStart) != tc.wantManual {
+				t.Fatalf("update error = %v; expected abort with manual recovery = %v", err, tc.wantManual)
 			}
 			want := []string{"close"}
 			if tc.wantRestart {

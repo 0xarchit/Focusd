@@ -45,6 +45,10 @@ func fakeShutdown(t *testing.T) (shutdownControl, *[]string, *int, *int) {
 		},
 		now:  func() time.Time { return clock },
 		wait: func(delay time.Duration) { clock = clock.Add(delay) },
+		start: func(path string) error {
+			t.Fatalf("unexpected restart of %s", path)
+			return nil
+		},
 	}
 	return control, &commands, &clients, &daemons
 }
@@ -172,8 +176,8 @@ func TestInstallerShutdownDaemonExitTimeout(t *testing.T) {
 		*daemons = 1
 		return response, err
 	}
-	if err := control.prepare(`C:\Focusd`); err == nil || !strings.Contains(err.Error(), "installation cancelled") {
-		t.Fatalf("daemon timeout error %v", err)
+	if err := control.prepare(`C:\Focusd`); !errors.Is(err, errTrackingNeedsStart) {
+		t.Fatalf("daemon timeout should explain how to resume tracking: %v", err)
 	}
 }
 
@@ -181,5 +185,59 @@ func TestInstallerShutdownRejectsRelativeDirectory(t *testing.T) {
 	control, _, _, _ := fakeShutdown(t)
 	if err := control.prepare(`Focusd`); err == nil {
 		t.Fatal("relative installation directory accepted")
+	}
+}
+
+func TestInstallerAbortRestoresDaemonAfterAcceptedShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		state   string
+		exitsAt time.Duration
+	}{
+		{state: "deferred", exitsAt: 12 * time.Second},
+		{state: "guarded", exitsAt: time.Second},
+		{state: "failed", exitsAt: time.Second},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			control, _, _, _ := fakeShutdown(t)
+			call, count := control.call, control.count
+			var stopRequested bool
+			started := control.now()
+			control.call = func(request coreapi.Request) (coreapi.Response, error) {
+				response, err := call(request)
+				if request.Command != "stop" {
+					return response, err
+				}
+				stopRequested = true
+				response.State = tc.state
+				if tc.state == "deferred" {
+					return response, nil
+				}
+				response.OK = false
+				response.Error = "persistence was incomplete"
+				return response, &coreapi.RPCError{Response: response}
+			}
+			control.count = func(name, dir string) (int, error) {
+				if name == system.DaemonProcessName && stopRequested && control.now().Sub(started) < tc.exitsAt {
+					return 1, nil
+				}
+				return count(name, dir)
+			}
+			restarted := false
+			endpoint, err := control.endpoint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			control.start = func(path string) error {
+				if path != endpoint.ExePath || control.now().Sub(started) < tc.exitsAt {
+					t.Fatalf("unsafe restart of %s at %s", path, control.now().Sub(started))
+				}
+				restarted = true
+				return nil
+			}
+			err = control.prepare(`C:\Focusd`)
+			if err == nil || errors.Is(err, errTrackingNeedsStart) || !restarted {
+				t.Fatalf("installer preparation result = %v, restarted = %v", err, restarted)
+			}
+		})
 	}
 }

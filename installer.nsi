@@ -119,10 +119,17 @@ FunctionEnd
   ExecWait '"$PLUGINSDIR\focusd-control.exe" shutdown-clients --install-dir "$INSTDIR" ${options}' $0
   IfErrors shutdown_failed
   StrCmp $0 "0" shutdown_ready
+  StrCmp $0 "3" tracking_restart_needed
   shutdown_failed:
     DetailPrint "Focusd could not shut down safely. Close all Focusd terminals and stop the daemon manually, then retry. Older versions must be stopped manually."
     IfSilent +2
       MessageBox MB_OK|MB_ICONEXCLAMATION "Focusd could not shut down safely. Close all Focusd terminals and stop the daemon manually, then retry. Older versions must be stopped manually."
+    SetErrorLevel 2
+    Abort
+  tracking_restart_needed:
+    DetailPrint "Focusd did not make installation changes. After the old daemon exits, run focusd start to resume tracking."
+    IfSilent +2
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Focusd did not make installation changes. After the old daemon exits, run focusd start to resume tracking."
     SetErrorLevel 2
     Abort
   shutdown_ready:

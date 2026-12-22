@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,12 +18,15 @@ const (
 	installerShutdownTimeout = 10 * time.Second
 )
 
+var errTrackingNeedsStart = errors.New("wait for any pending shutdown to finish, then run 'focusd start' to resume tracking")
+
 type shutdownControl struct {
 	endpoint func() (coreapi.Endpoint, error)
 	call     func(coreapi.Request) (coreapi.Response, error)
 	count    func(string, string) (int, error)
 	now      func() time.Time
 	wait     func(time.Duration)
+	start    func(string) error
 }
 
 func runShutdownClients(args []string) {
@@ -31,9 +35,19 @@ func runShutdownClients(args []string) {
 		fmt.Fprintln(os.Stderr, "Usage: focusd shutdown-clients --install-dir <absolute directory> [--uninstall]")
 		os.Exit(1)
 	}
-	control := shutdownControl{coreapi.ReadEndpoint, coreapi.Call, system.CountInstancesInDirChecked, time.Now, time.Sleep}
+	control := shutdownControl{
+		endpoint: coreapi.ReadEndpoint,
+		call:     coreapi.Call,
+		count:    system.CountInstancesInDirChecked,
+		now:      time.Now,
+		wait:     time.Sleep,
+		start:    system.StartUpdateDaemon,
+	}
 	if err := control.prepare(args[3]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, errTrackingNeedsStart) {
+			os.Exit(3)
+		}
 		os.Exit(1)
 	}
 	if uninstall && strings.EqualFold(filepath.Clean(args[3]), system.GetInstallDir()) {
@@ -105,36 +119,64 @@ func (control shutdownControl) prepare(directory string) error {
 		}
 		control.wait(100 * time.Millisecond)
 	}
-	if _, err := control.request(endpoint, "stop"); err != nil {
-		return fmt.Errorf("stop Focusd daemon: %w", err)
+	_, stopErr := control.request(endpoint, "stop")
+	if !coreapi.StopAccepted(stopErr) {
+		return fmt.Errorf("stop Focusd daemon: %w", stopErr)
 	}
-	deadline = control.now().Add(installerShutdownTimeout)
+	if stopErr == nil {
+		stopErr = control.waitForExit(directory, true, installerShutdownTimeout)
+		if stopErr == nil {
+			return nil
+		}
+	}
+	// The installer will abort before modifying files. Restore the old daemon
+	// once its accepted shutdown finishes.
+	err := fmt.Errorf("installation cancelled after Focusd accepted shutdown: %w", stopErr)
+	return errors.Join(err, control.restoreTracking(endpoint.ExePath))
+}
+
+func (control shutdownControl) waitForExit(directory string, includeTerminals bool, timeout time.Duration) error {
+	deadline := control.now().Add(timeout)
 	for {
 		daemons, err := control.count(system.DaemonProcessName, directory)
 		if err != nil {
 			return fmt.Errorf("verify daemon process exit: %w", err)
 		}
-		clients, err := control.count("focusd.exe", directory)
-		if err != nil {
-			return fmt.Errorf("verify terminal process exit: %w", err)
+		clients := 0
+		if includeTerminals {
+			clients, err = control.count("focusd.exe", directory)
+			if err != nil {
+				return fmt.Errorf("verify terminal process exit: %w", err)
+			}
 		}
 		if daemons == 0 && clients == 0 {
 			return nil
 		}
 		if !control.now().Before(deadline) {
-			return fmt.Errorf("Focusd processes have not exited; installation cancelled")
+			return fmt.Errorf("Focusd processes have not exited after %s", timeout)
 		}
 		control.wait(100 * time.Millisecond)
 	}
 }
 
+func (control shutdownControl) restoreTracking(exePath string) error {
+	if err := control.waitForExit(filepath.Dir(exePath), false, time.Minute); err != nil {
+		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
+	}
+	if err := control.start(exePath); err != nil {
+		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
+	}
+	return nil
+}
+
 func (control shutdownControl) request(endpoint coreapi.Endpoint, command string) (coreapi.Response, error) {
 	response, err := control.call(coreapi.Request{Command: command, Generation: endpoint.Generation})
-	if err != nil {
+	warning := command == "stop" && err != nil && coreapi.StopAccepted(err)
+	if err != nil && !warning {
 		return response, err
 	}
-	if !response.OK || response.Version != coreapi.ProtocolVersion || response.Generation != endpoint.Generation {
+	if (!response.OK && !warning) || response.Version != coreapi.ProtocolVersion || response.Generation != endpoint.Generation {
 		return response, fmt.Errorf("daemon shutdown response identity does not match")
 	}
-	return response, nil
+	return response, err
 }

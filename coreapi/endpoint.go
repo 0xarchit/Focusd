@@ -139,7 +139,7 @@ const (
 	DaemonUnknown DaemonLiveness = iota
 	// DaemonAlive means the published PID is running with the published image.
 	DaemonAlive
-	// DaemonStopped means no daemon published discovery.
+	// DaemonStopped means the requested generation no longer owns discovery.
 	DaemonStopped
 )
 
@@ -148,13 +148,16 @@ const (
 // status request: the controller processes requests one at a time, so a status
 // request queues behind exactly the slow database operation that caused the
 // caller's timeout. Process identity answers immediately even then.
-func ProbeDaemon() DaemonLiveness {
+func ProbeDaemon(generation string) DaemonLiveness {
 	endpoint, err := ReadEndpoint()
 	if err != nil {
 		if os.IsNotExist(err) {
 			return DaemonStopped
 		}
 		return DaemonUnknown
+	}
+	if generation != "" && endpoint.Generation != generation {
+		return DaemonStopped
 	}
 	if err := verifyEndpointProcess(endpoint); err != nil {
 		return DaemonUnknown

@@ -352,37 +352,25 @@ func TestFlushStillSucceedsWhenPersistenceWorks(t *testing.T) {
 	}
 }
 
-// TestControllerDefersStopWhileResetRuns pins L37: a stop that arrives during
-// a reset is acknowledged and applied after the reset finishes instead of being
-// rejected (and then force-killed by the CLI mid-backup).
-func TestControllerDefersStopWhileResetRuns(t *testing.T) {
+func TestStopDuringResetPreservesFailureReceipt(t *testing.T) {
 	c := testController(t)
 	c.busy = true
-
-	response := c.handle(controllerCommand("stop"))
-	if !response.OK || response.State != "deferred" || !c.pendingStop {
-		t.Fatalf("stop during reset = %+v pending=%v; want a deferred acknowledgement", response, c.pendingStop)
-	}
-	c.pendingStop = false
-	if response := c.handle(controllerCommand("flush")); response.OK || response.State != "busy" {
-		t.Fatalf("flush bypassed the reset worker: %+v", response)
-	}
-}
-
-// TestDeferredStopRepliesThenCancels pins that the deferred acknowledgement
-// reaches the client before the daemon starts shutting down.
-func TestDeferredStopRepliesThenCancels(t *testing.T) {
-	c := testController(t)
-	c.busy = true
+	c.operations["reset-operation"] = coreapi.Response{OK: true, State: "running"}
 	go func() { queued := <-c.requests; c.processRequest(queued) }()
 
 	response := c.tracker.SubmitRequest(controllerCommand("stop"))
-	if !response.OK || response.State != "deferred" {
-		t.Fatalf("deferred stop acknowledgement lost: %+v", response)
+	if response.OK || response.State != "busy" || c.pendingStop {
+		t.Fatalf("stop during reset = %+v pending=%v; want the daemon to remain running", response, c.pendingStop)
 	}
 	select {
 	case <-c.tracker.ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("deferred stop did not cancel the controller")
+		t.Fatal("a rejected stop cancelled the controller")
+	default:
+	}
+	c.finishReset(resetCompletion{operation: "reset-operation", err: errors.New("reset write failed")})
+	request := controllerCommand("operation-status")
+	request.OperationID = "reset-operation"
+	if response := c.handle(request); response.State != "failed" || response.Error != "reset write failed" {
+		t.Fatalf("reset failure receipt = %+v", response)
 	}
 }

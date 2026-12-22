@@ -396,37 +396,15 @@ func prepareUpdateProcesses() (func() error, error) {
 
 	// An acknowledged stop can outlive preparation, especially during a reset.
 	// If installation aborts, wait for that shutdown before restoring tracking.
-	dir := filepath.Dir(endpoint.ExePath)
-	restart := func() error {
-		if err := waitForUpdateDaemonExit(dir, time.Minute); err != nil {
-			return err
-		}
-		return updateStartDaemon(endpoint.ExePath)
-	}
+	control := shutdownControl{count: updateCount, now: updateNow, wait: updateWait, start: updateStartDaemon}
+	restart := func() error { return control.restoreTracking(endpoint.ExePath) }
 	if stopErr != nil {
 		return restart, fmt.Errorf("stop daemon before update: %w", stopErr)
 	}
-	if err := waitForUpdateDaemonExit(dir, 3*time.Second); err != nil {
+	if err := control.waitForExit(filepath.Dir(endpoint.ExePath), false, 3*time.Second); err != nil {
 		return restart, fmt.Errorf("verify daemon shutdown: %w", err)
 	}
 	return restart, nil
-}
-
-func waitForUpdateDaemonExit(dir string, timeout time.Duration) error {
-	deadline := updateNow().Add(timeout)
-	for {
-		count, err := updateCount(system.DaemonProcessName, dir)
-		if err != nil {
-			return err
-		}
-		if count == 0 {
-			return nil
-		}
-		if !updateNow().Before(deadline) {
-			return fmt.Errorf("daemon has not exited after %s", timeout)
-		}
-		updateWait(100 * time.Millisecond)
-	}
 }
 
 func verifyNoUpdateDaemon(previousDirectory string) error {

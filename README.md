@@ -88,7 +88,7 @@ If an older updater reports `verify daemon shutdown`, close any open Focusd term
 ```
 focusd                       Launch interactive TUI (default)
 focusd start                 Start the background daemon
-focusd stop                  Stop the daemon (graceful via IPC, falls back to kill)
+focusd stop                  Request graceful shutdown of the current daemon
 focusd status        (s)     Daemon + tracking status with today's top 5 apps
 focusd stats         (st)    Full daily breakdown: top apps + grouped browsing
 focusd pause         (p)     Pause tracking (daemon keeps running, drops samples)
