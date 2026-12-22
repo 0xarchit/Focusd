@@ -289,10 +289,13 @@ var (
 	stageInstallerZIP = func(reader io.Reader, expected string, limit int64) (updateStage, error) {
 		return system.StageVerifiedInstallerZIP(reader, expected, limit)
 	}
-	prepareForUpdate = prepareUpdateProcesses
-	updateRPC        = coreapi.Call
-	updateEndpoint   = coreapi.ReadEndpoint
-	updateCount      = system.CountInstancesInDirChecked
+	prepareForUpdate  = prepareUpdateProcesses
+	updateRPC         = coreapi.Call
+	updateEndpoint    = coreapi.ReadEndpoint
+	updateCount       = system.CountInstancesInDirChecked
+	updateStartDaemon = system.StartUpdateDaemon
+	updateNow         = time.Now
+	updateWait        = time.Sleep
 )
 
 func performUpdate(version string) error {
@@ -386,25 +389,44 @@ func prepareUpdateProcesses() (func() error, error) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if _, err := updateRPC(coreapi.Request{Command: "stop", Generation: endpoint.Generation}); err != nil {
-		return nil, fmt.Errorf("stop daemon before update: %w", err)
+	_, stopErr := updateRPC(coreapi.Request{Command: "stop", Generation: endpoint.Generation})
+	if !coreapi.StopAccepted(stopErr) {
+		return nil, fmt.Errorf("stop daemon before update: %w", stopErr)
 	}
-	restart := func() error { return system.StartUpdateDaemon(endpoint.ExePath) }
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		count, err := updateCount(system.DaemonProcessName, filepath.Dir(endpoint.ExePath))
-		if err != nil {
-			return restart, fmt.Errorf("verify daemon shutdown: %w", err)
+
+	// An acknowledged stop can outlive preparation, especially during a reset.
+	// If installation aborts, wait for that shutdown before restoring tracking.
+	dir := filepath.Dir(endpoint.ExePath)
+	restart := func() error {
+		if err := waitForUpdateDaemonExit(dir, time.Minute); err != nil {
+			return err
 		}
-		if count == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("daemon has not exited; update cancelled")
-		}
-		time.Sleep(100 * time.Millisecond)
+		return updateStartDaemon(endpoint.ExePath)
+	}
+	if stopErr != nil {
+		return restart, fmt.Errorf("stop daemon before update: %w", stopErr)
+	}
+	if err := waitForUpdateDaemonExit(dir, 3*time.Second); err != nil {
+		return restart, fmt.Errorf("verify daemon shutdown: %w", err)
 	}
 	return restart, nil
+}
+
+func waitForUpdateDaemonExit(dir string, timeout time.Duration) error {
+	deadline := updateNow().Add(timeout)
+	for {
+		count, err := updateCount(system.DaemonProcessName, dir)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return nil
+		}
+		if !updateNow().Before(deadline) {
+			return fmt.Errorf("daemon has not exited after %s", timeout)
+		}
+		updateWait(100 * time.Millisecond)
+	}
 }
 
 func verifyNoUpdateDaemon(previousDirectory string) error {

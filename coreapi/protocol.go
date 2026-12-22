@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -56,6 +57,17 @@ func (e *RPCError) Error() string {
 		return e.Response.Error
 	}
 	return "daemon rejected the request"
+}
+
+// StopAccepted reports whether Call acknowledged a stop request. Guarded and
+// failed stop replies still schedule shutdown, but warn that persistence was
+// incomplete. This interpretation applies only to the stop command.
+func StopAccepted(err error) bool {
+	if err == nil {
+		return true
+	}
+	var rpcErr *RPCError
+	return errors.As(err, &rpcErr) && (rpcErr.Response.State == "guarded" || rpcErr.Response.State == "failed")
 }
 
 // ReadRequest accepts one bounded JSON envelope. The caller owns connection deadlines.

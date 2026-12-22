@@ -73,7 +73,6 @@ type statsLoadedMsg struct {
 type secondTickMsg time.Time
 type splashDoneMsg struct{}
 type flushDoneMsg struct{}
-type daemonStopMsg bool
 type toastKind int
 
 const (
@@ -246,15 +245,6 @@ func flushCmd() tea.Cmd {
 // pointer receiver, otherwise the updated timestamp is discarded on the copy.
 func (m *Model) dueForRefreshForTest(now time.Time) bool {
 	return m.dueForRefresh(now)
-}
-
-// stopDaemonCmd stops the daemon without blocking the render loop: the IPC
-// round trip has multi-second dial and read deadlines, and running it inline
-// froze the TUI for up to that long.
-func stopDaemonCmd() tea.Cmd {
-	return func() tea.Msg {
-		return daemonStopMsg(coreapi.SendIPCCmd("stop"))
-	}
 }
 
 func loadDashboard(requestID uint64) tea.Cmd {
@@ -654,13 +644,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.addToast("Daemon started", toastSuccess)
 		}
-	case daemonStopMsg:
-		if bool(msg) {
-			m.addToast("Daemon stopped gracefully", toastSuccess)
-		} else {
-			m.addToast("Failed to stop daemon gracefully", toastError)
-		}
-		cmds = append(cmds, m.daemonStatusCmd())
 	case dashboardLoadedMsg:
 		if !m.acceptDashboardLoad(msg.RequestID) {
 			break

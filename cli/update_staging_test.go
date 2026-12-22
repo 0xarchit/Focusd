@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"focusd/coreapi"
 )
@@ -241,6 +242,85 @@ func TestUpdateWithStaleEndpointDoesNotAbort(t *testing.T) {
 			cleanup, err := prepareUpdateProcesses()
 			if cleanup != nil || (err != nil) != (tc.replacement || tc.count > 0) {
 				t.Errorf("cleanup set = %t, err = %v", cleanup != nil, err)
+			}
+		})
+	}
+}
+
+func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stop        coreapi.Response
+		exitsAt     time.Duration
+		wantRestart bool
+	}{
+		{name: "deferred stop outlives update timeout", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 4 * time.Second, wantRestart: true},
+		{name: "persistence failed while stopping", stop: coreapi.Response{State: "failed", Error: "checkpoint failed"}, exitsAt: time.Second, wantRestart: true},
+		{name: "guarded stop", stop: coreapi.Response{State: "guarded", Error: "clock unavailable"}, exitsAt: time.Second, wantRestart: true},
+		{name: "stop refused", stop: coreapi.Response{State: "busy", Error: "reset running"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubUpdateDownload(t)
+			originalEndpoint, originalRPC, originalCount := updateEndpoint, updateRPC, updateCount
+			originalNow, originalWait, originalStart := updateNow, updateWait, updateStartDaemon
+			originalStage := stageInstaller
+			t.Cleanup(func() {
+				updateEndpoint, updateRPC, updateCount = originalEndpoint, originalRPC, originalCount
+				updateNow, updateWait, updateStartDaemon = originalNow, originalWait, originalStart
+				stageInstaller = originalStage
+			})
+
+			dir := t.TempDir()
+			exe := filepath.Join(dir, "focusd_daemon.exe")
+			updateEndpoint = func() (coreapi.Endpoint, error) {
+				return coreapi.Endpoint{Generation: "generation", ExePath: exe}, nil
+			}
+			updateRPC = func(request coreapi.Request) (coreapi.Response, error) {
+				switch request.Command {
+				case "shutdown-clients", "status":
+					return coreapi.Response{OK: true, Data: json.RawMessage("{\"active_clients\":0}")}, nil
+				case "stop":
+					if !tc.stop.OK {
+						return tc.stop, &coreapi.RPCError{Response: tc.stop}
+					}
+					return tc.stop, nil
+				default:
+					t.Fatalf("unexpected RPC: %s", request.Command)
+					return coreapi.Response{}, nil
+				}
+			}
+			elapsed := time.Duration(0)
+			updateNow = func() time.Time { return time.Unix(0, 0).Add(elapsed) }
+			updateWait = func(d time.Duration) { elapsed += d }
+			updateCount = func(_ string, gotDir string) (int, error) {
+				if gotDir != dir || !tc.wantRestart {
+					t.Fatalf("unexpected restart directory check: %s", gotDir)
+				}
+				if elapsed < tc.exitsAt {
+					return 1, nil
+				}
+				return 0, nil
+			}
+			var events []string
+			stageInstaller = func(io.Reader, string, int64) (updateStage, error) {
+				return &fakeUpdateStage{events: &events}, nil
+			}
+			updateStartDaemon = func(path string) error {
+				if path != exe || elapsed < tc.exitsAt {
+					t.Fatalf("started %q at %s; expected %q after %s", path, elapsed, exe, tc.exitsAt)
+				}
+				events = append(events, "restart")
+				return nil
+			}
+			if err := performUpdate("3.1.1"); err == nil {
+				t.Fatal("update should abort")
+			}
+			want := []string{"close"}
+			if tc.wantRestart {
+				want = []string{"restart", "close"}
+			}
+			if !reflect.DeepEqual(events, want) {
+				t.Fatalf("events = %v; want %v", events, want)
 			}
 		})
 	}

@@ -117,7 +117,7 @@ func (m *Model) handleSettingsKey(key string) (Model, tea.Cmd) {
 		switch m.settingsSelected {
 		case 0:
 			if m.daemonActive {
-				return *m, stopDaemonCmd()
+				return *m, m.rpcCmd(coreapi.Request{Command: "stop", Generation: m.daemonGeneration})
 			}
 			clientID := m.clientID
 			return *m, func() tea.Msg {
