@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,9 +20,9 @@ func testEndpoint(t *testing.T) Endpoint {
 	return Endpoint{Version: ProtocolVersion, Address: "127.0.0.1:12345", Generation: "daemon-generation", PID: 123, ExePath: filepath.Join(t.TempDir(), "focusd_daemon.exe")}
 }
 
-// trustEndpointProcess stubs peer verification for tests that use a synthetic
-// endpoint instead of a real daemon process.
-func trustEndpointProcess(t *testing.T, endpoint Endpoint) {
+// trustEndpointImage stubs the image lookup of the advertised daemon process
+// for tests that use a synthetic endpoint instead of a real daemon process.
+func trustEndpointImage(t *testing.T, endpoint Endpoint) {
 	t.Helper()
 	original := readEndpointOwner
 	readEndpointOwner = func(pid int) (string, uint64, error) {
@@ -30,6 +32,21 @@ func trustEndpointProcess(t *testing.T, endpoint Endpoint) {
 		return endpoint.ExePath, 1, nil
 	}
 	t.Cleanup(func() { readEndpointOwner = original })
+}
+
+// trustEndpointProcess additionally stubs the connected-listener lookup, so a
+// synthetic endpoint is accepted end to end.
+func trustEndpointProcess(t *testing.T, endpoint Endpoint) {
+	t.Helper()
+	trustEndpointImage(t, endpoint)
+	original := readListenerOwner
+	readListenerOwner = func(remote *net.TCPAddr) (int, error) {
+		if remote == nil {
+			return 0, fmt.Errorf("missing peer address")
+		}
+		return endpoint.PID, nil
+	}
+	t.Cleanup(func() { readListenerOwner = original })
 }
 
 func TestEndpointRejectsRemoteAndIncompleteDiscovery(t *testing.T) {
@@ -372,5 +389,240 @@ func TestCallKeepsEndpointPublishedByANewerGeneration(t *testing.T) {
 	got, err := ReadEndpoint()
 	if err != nil || got.Generation != newer.Generation {
 		t.Fatalf("newer generation lost: %+v, %v", got, err)
+	}
+}
+
+// TestCallNeverSendsTokenToSquattingListener pins the connected-peer check: the
+// advertised PID is alive with the advertised image, but the socket actually
+// connected to belongs to another process. The token must not be written.
+// Unlike the PID check before dialing, this uses the real TCP owner table.
+func TestCallNeverSendsTokenToSquattingListener(t *testing.T) {
+	setupTempAppData(t)
+	if _, err := EnsureIPCToken(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	endpoint := testEndpoint(t)
+	endpoint.Address = listener.Addr().String()
+	// The squatter is this test process; the endpoint advertises another PID.
+	endpoint.PID = os.Getpid() + 1
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	trustEndpointImage(t, endpoint)
+
+	received := make(chan []byte, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			received <- nil
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		data, _ := io.ReadAll(conn)
+		received <- data
+	}()
+
+	if _, err := Call(Request{Command: "stop"}); err == nil {
+		t.Fatal("token was sent to a listener owned by another process")
+	}
+	if data := <-received; len(data) != 0 {
+		t.Fatalf("squatting listener received %q", data)
+	}
+}
+
+// TestCallTimeoutIsRetryableAgainstSlowServer pins the client half of P1: the
+// production Call deadline against a server that is still processing yields a
+// recognizable timeout, while a retry against the same daemon succeeds.
+func TestCallTimeoutIsRetryableAgainstSlowServer(t *testing.T) {
+	setupTempAppData(t)
+	if _, err := EnsureIPCToken(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	endpoint := testEndpoint(t)
+	endpoint.Address = listener.Addr().String()
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	trustEndpointProcess(t, endpoint)
+
+	original := ipcCallTimeout
+	callTimeout := 100 * time.Millisecond
+	ipcCallTimeout = callTimeout
+	t.Cleanup(func() { ipcCallTimeout = original })
+
+	var mu sync.Mutex
+	slow := true
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				request, err := ReadRequest(conn)
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				delay := slow
+				slow = false
+				mu.Unlock()
+				if delay {
+					// Longer than the client deadline, like a slow database operation.
+					time.Sleep(3 * callTimeout)
+				}
+				_ = WriteResponse(conn, Response{OK: true, Generation: endpoint.Generation, RequestID: request.RequestID})
+			}(conn)
+		}
+	}()
+
+	if _, err := Call(Request{Command: "status"}); err == nil {
+		t.Fatal("slow server did not hit the client deadline")
+	} else {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("err=%v; want a recognizable timeout", err)
+		}
+	}
+	response, err := Call(Request{Command: "status"})
+	if err != nil || !response.OK {
+		t.Fatalf("retry after timeout: response=%+v err=%v", response, err)
+	}
+}
+
+// TestRemoveEndpointKeepsReplacement pins the removal race: a replacement
+// endpoint written between the generation check and the delete must survive.
+// The hook runs under the endpoint lock, simulating a writer that ignores it.
+func TestRemoveEndpointKeepsReplacement(t *testing.T) {
+	setupTempAppData(t)
+	endpoint := testEndpoint(t)
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	replacement := endpoint
+	replacement.Generation = "replacement-generation"
+
+	original := beforeEndpointRemove
+	beforeEndpointRemove = func() {
+		path, err := endpointPath()
+		if err != nil {
+			t.Fatalf("endpoint path: %v", err)
+		}
+		data, err := json.Marshal(replacement)
+		if err != nil {
+			t.Fatalf("marshal replacement: %v", err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatalf("write replacement: %v", err)
+		}
+	}
+	t.Cleanup(func() { beforeEndpointRemove = original })
+
+	if err := RemoveEndpoint(endpoint.Generation); err == nil {
+		t.Fatal("removal deleted an endpoint whose generation changed")
+	}
+	got, err := ReadEndpoint()
+	if err != nil || got.Generation != replacement.Generation {
+		t.Fatalf("replacement endpoint lost: %+v, %v", got, err)
+	}
+}
+
+// TestProbeDaemonClassifiesDiscovery pins the state check used before a forced
+// stop: live verified process, unverifiable discovery, and absent discovery
+// are distinct outcomes.
+func TestProbeDaemonClassifiesDiscovery(t *testing.T) {
+	setupTempAppData(t)
+	if got := ProbeDaemon(); got != DaemonStopped {
+		t.Fatalf("no discovery: got %v; want DaemonStopped", got)
+	}
+	endpoint := testEndpoint(t)
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	original := readEndpointOwner
+	t.Cleanup(func() { readEndpointOwner = original })
+	readEndpointOwner = func(int) (string, uint64, error) { return endpoint.ExePath, 1, nil }
+	if got := ProbeDaemon(); got != DaemonAlive {
+		t.Fatalf("verified process: got %v; want DaemonAlive", got)
+	}
+	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errors.New("process has exited") }
+	if got := ProbeDaemon(); got != DaemonUnknown {
+		t.Fatalf("unverifiable discovery: got %v; want DaemonUnknown", got)
+	}
+	if err := RemoveEndpoint(endpoint.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if got := ProbeDaemon(); got != DaemonStopped {
+		t.Fatalf("after removal: got %v; want DaemonStopped", got)
+	}
+}
+
+// TestListenerProcessOwnerReadsTheRealTCPTable pins the socket-owner lookup on
+// a real listener: this test process owns it, and the port is decoded from the
+// network byte order Windows stores in the table.
+func TestListenerProcessOwnerReadsTheRealTCPTable(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatal("expected a TCP address")
+	}
+	pid, err := listenerProcessOwner(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid != os.Getpid() {
+		t.Fatalf("listener owner = %d; want this process %d", pid, os.Getpid())
+	}
+}
+
+// TestEndpointLockSerializesPublication pins that publication waits for an
+// endpoint lock held elsewhere (another process in production), which is what
+// keeps removal from deleting a replacement.
+func TestEndpointLockSerializesPublication(t *testing.T) {
+	setupTempAppData(t)
+	endpoint := testEndpoint(t)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		if err := withEndpointLock(func() error {
+			close(entered)
+			<-release
+			return nil
+		}); err != nil {
+			t.Errorf("lock holder: %v", err)
+		}
+	}()
+	<-entered
+
+	published := make(chan error, 1)
+	go func() { published <- PublishEndpoint(endpoint) }()
+	select {
+	case err := <-published:
+		t.Fatalf("publication ignored the endpoint lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-holderDone
+	if err := <-published; err != nil {
+		t.Fatal(err)
 	}
 }

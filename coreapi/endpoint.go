@@ -1,6 +1,7 @@
 package coreapi
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,11 +10,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"focusd/system"
+	"golang.org/x/sys/windows"
 )
 
 const endpointFile = "ipc.endpoint.json"
+
+// endpointLockFile serializes discovery publication and removal between the
+// daemon and every client process. It is never deleted: removing a file that
+// another process has locked would break mutual exclusion.
+const endpointLockFile = "ipc.endpoint.lock"
 
 // Endpoint binds an ephemeral loopback listener to one profile owner.
 type Endpoint struct {
@@ -30,6 +38,32 @@ func endpointPath() (string, error) {
 		return "", fmt.Errorf("APPDATA environment variable not set")
 	}
 	return filepath.Join(appData, "focusd", endpointFile), nil
+}
+
+// withEndpointLock runs action while holding the cross-process discovery lock.
+// The lock is released by the kernel if the holder exits, so a crashed daemon
+// or client cannot wedge discovery forever.
+func withEndpointLock(action func() error) error {
+	path, err := endpointPath()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lockFile, err := os.OpenFile(filepath.Join(dir, endpointLockFile), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("open daemon endpoint lock: %w", err)
+	}
+	defer lockFile.Close()
+	var overlapped windows.Overlapped
+	handle := windows.Handle(lockFile.Fd())
+	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped); err != nil {
+		return fmt.Errorf("lock daemon endpoint: %w", err)
+	}
+	defer windows.UnlockFileEx(handle, 0, 1, 0, &overlapped)
+	return action()
 }
 
 func validateEndpoint(endpoint Endpoint) error {
@@ -54,6 +88,8 @@ func validateEndpoint(endpoint Endpoint) error {
 }
 
 // PublishEndpoint is called while the daemon holds the profile writer lock.
+// The endpoint lock keeps a client's stale-endpoint cleanup from deleting a
+// file published by a replacement daemon.
 func PublishEndpoint(endpoint Endpoint) error {
 	if err := validateEndpoint(endpoint); err != nil {
 		return err
@@ -62,7 +98,9 @@ func PublishEndpoint(endpoint Endpoint) error {
 	if err != nil {
 		return err
 	}
-	return system.WritePrivateFileAtomic(path, func(writer io.Writer) error { return json.NewEncoder(writer).Encode(endpoint) })
+	return withEndpointLock(func() error {
+		return system.WritePrivateFileAtomic(path, func(writer io.Writer) error { return json.NewEncoder(writer).Encode(endpoint) })
+	})
 }
 
 // readEndpointOwner resolves the image identity of a process. It is a
@@ -82,6 +120,38 @@ func verifyEndpointProcess(endpoint Endpoint) error {
 		return fmt.Errorf("daemon process %d does not own the published endpoint", endpoint.PID)
 	}
 	return nil
+}
+
+// DaemonLiveness classifies what published discovery proves about the daemon.
+type DaemonLiveness int
+
+const (
+	// DaemonUnknown means discovery exists but could not be verified either
+	// way, so the daemon may be wedged.
+	DaemonUnknown DaemonLiveness = iota
+	// DaemonAlive means the published PID is running with the published image.
+	DaemonAlive
+	// DaemonStopped means no daemon published discovery.
+	DaemonStopped
+)
+
+// ProbeDaemon reports whether published discovery still belongs to a live
+// daemon process. It deliberately checks process identity instead of sending a
+// status request: the controller processes requests one at a time, so a status
+// request queues behind exactly the slow database operation that caused the
+// caller's timeout. Process identity answers immediately even then.
+func ProbeDaemon() DaemonLiveness {
+	endpoint, err := ReadEndpoint()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return DaemonStopped
+		}
+		return DaemonUnknown
+	}
+	if err := verifyEndpointProcess(endpoint); err != nil {
+		return DaemonUnknown
+	}
+	return DaemonAlive
 }
 
 // ReadEndpoint validates discovery before any connection can leave loopback.
@@ -109,21 +179,164 @@ func ReadEndpoint() (Endpoint, error) {
 	return endpoint, validateEndpoint(endpoint)
 }
 
-// RemoveEndpoint cannot remove discovery published by a newer daemon generation.
+// beforeEndpointRemove runs under the endpoint lock after the generation check.
+// Tests use it to simulate a replacement written by a process that does not
+// take the lock.
+var beforeEndpointRemove = func() {}
+
+// RemoveEndpoint removes discovery only while it still describes generation.
+// Publication and removal are serialized across processes, and the generation
+// is re-read under the lock immediately before the delete, so a replacement
+// daemon's endpoint is never removed.
 func RemoveEndpoint(generation string) error {
-	endpoint, err := ReadEndpoint()
-	if os.IsNotExist(err) {
-		return nil
+	return withEndpointLock(func() error {
+		path, err := endpointPath()
+		if err != nil {
+			return err
+		}
+		endpoint, err := ReadEndpoint()
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if endpoint.Generation != generation {
+			return fmt.Errorf("daemon endpoint belongs to another generation")
+		}
+		beforeEndpointRemove()
+		// A writer that ignores the lock can still replace the file between
+		// the check and the delete; check the exact bytes again right before.
+		current, err := ReadEndpoint()
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.Generation != generation {
+			return fmt.Errorf("daemon endpoint belongs to another generation")
+		}
+		return os.Remove(path)
+	})
+}
+
+// readListenerOwner resolves the process owning the listening socket behind a
+// connected peer. It is a variable so tests can simulate listeners.
+var readListenerOwner = listenerProcessOwner
+
+// verifyConnectedPeer confirms that the socket just connected to belongs to
+// the daemon the endpoint advertises, before the long-lived token is written.
+// The PID and image check before dialing is independent of the connected
+// socket: a crashed daemon's port can be reused by any local process while the
+// advertised PID is still briefly resolvable. Residual race: the listener can
+// change owner between connect and the TCP table query. The check fails
+// closed in that case, except that a recycled PID matching both the published
+// PID and image would still be trusted - the same limit as any PID-based
+// identity on Windows.
+func verifyConnectedPeer(conn net.Conn, endpoint Endpoint) error {
+	remote, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return fmt.Errorf("connected peer address is unavailable")
 	}
+	pid, err := readListenerOwner(remote)
 	if err != nil {
-		return err
+		return fmt.Errorf("verify listener %s: %w", remote, err)
 	}
-	if endpoint.Generation != generation {
-		return fmt.Errorf("daemon endpoint belongs to another generation")
+	if pid != endpoint.PID {
+		return fmt.Errorf("listener %s is owned by process %d, not daemon process %d", remote, pid, endpoint.PID)
 	}
-	path, err := endpointPath()
+	exePath, _, err := readEndpointOwner(pid)
 	if err != nil {
-		return err
+		return fmt.Errorf("daemon process %d is not running: %w", pid, err)
 	}
-	return os.Remove(path)
+	if exePath == "" || !strings.EqualFold(filepath.Clean(exePath), filepath.Clean(endpoint.ExePath)) {
+		return fmt.Errorf("listener %s is owned by an unexpected executable", remote)
+	}
+	return nil
+}
+
+// MIB_TCPROW_OWNER_PID from iphlpapi.h: the owner of one TCP socket.
+type mibTCPRowOwnerPID struct {
+	State      uint32
+	LocalAddr  uint32
+	LocalPort  uint32
+	RemoteAddr uint32
+	RemotePort uint32
+	OwningPID  uint32
+}
+
+const (
+	tcpTableOwnerPIDListener = 3 // TCP_TABLE_OWNER_PID_LISTENER
+)
+
+var (
+	iphlpapi                = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetExtendedTCPTable = iphlpapi.NewProc("GetExtendedTcpTable")
+)
+
+// tcpListenerRows returns the IPv4 listening sockets with their owning PIDs.
+func tcpListenerRows() ([]mibTCPRowOwnerPID, error) {
+	var size uint32
+	ret, _, callErr := procGetExtendedTCPTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), tcpTableOwnerPIDListener, 0)
+	if ret != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, fmt.Errorf("measure TCP listener table: %w", callErr)
+	}
+	if size < 4 {
+		return nil, fmt.Errorf("TCP listener table is too small")
+	}
+	buffer := make([]byte, size)
+	ret, _, callErr = procGetExtendedTCPTable.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), tcpTableOwnerPIDListener, 0)
+	if ret != 0 {
+		return nil, fmt.Errorf("read TCP listener table: %w", callErr)
+	}
+	count := *(*uint32)(unsafe.Pointer(&buffer[0]))
+	if count == 0 {
+		return nil, nil
+	}
+	// The table starts with a DWORD count, then the rows; the Go heap keeps
+	// the buffer word-aligned, so buffer[4:] satisfies the rows' alignment.
+	rows := unsafe.Slice((*mibTCPRowOwnerPID)(unsafe.Pointer(&buffer[4])), count)
+	result := make([]mibTCPRowOwnerPID, count)
+	copy(result, rows)
+	return result, nil
+}
+
+// listenerProcessOwner finds the PID owning the listening socket for one
+// connected peer. The endpoint is a literal loopback address, so the listener
+// must be bound to exactly that address and port; a wildcard or different
+// binding is not the daemon that published it.
+func listenerProcessOwner(remote *net.TCPAddr) (int, error) {
+	if remote == nil {
+		return 0, fmt.Errorf("missing connected peer address")
+	}
+	ip := remote.IP.To4()
+	if ip == nil {
+		return 0, fmt.Errorf("connected peer %s is not IPv4", remote)
+	}
+	rows, err := tcpListenerRows()
+	if err != nil {
+		return 0, err
+	}
+	wantAddr := binary.LittleEndian.Uint32(ip)
+	wantPort := uint16(remote.Port)
+	owner := -1
+	for _, row := range rows {
+		if row.LocalAddr != wantAddr || reverseBytes16(uint16(row.LocalPort)) != wantPort {
+			continue
+		}
+		if owner != -1 && int(row.OwningPID) != owner {
+			return 0, fmt.Errorf("listener %s has multiple owners", remote)
+		}
+		owner = int(row.OwningPID)
+	}
+	if owner < 0 {
+		return 0, fmt.Errorf("no listener owns %s", remote)
+	}
+	return owner, nil
+}
+
+// reverseBytes16 converts a network-order port stored in a DWORD.
+func reverseBytes16(port uint16) uint16 {
+	return port<<8 | port>>8
 }

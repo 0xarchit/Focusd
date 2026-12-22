@@ -12,6 +12,13 @@ import (
 
 const IPCAddress = "127.0.0.1:48321"
 
+// ipcCallTimeout bounds dialing and each IPC envelope exchange. The daemon can
+// spend longer than this persisting tracked data, so a timeout means the
+// outcome is uncertain - not that the daemon is gone. Callers must check
+// daemon state before treating it as unreachable. A variable so tests can
+// exercise the deadline without waiting the production budget.
+var ipcCallTimeout = 5 * time.Second
+
 // ErrDaemonStopped reports discovery that no live daemon owns. Callers treat it
 // as "not running" instead of an unknown failure.
 var ErrDaemonStopped = errors.New("focusd daemon is not running")
@@ -23,6 +30,7 @@ func SendIPCCmd(cmd string) bool {
 
 // Call authenticates to the current profile owner without a fixed-port fallback.
 func Call(request Request) (Response, error) {
+	timeout := ipcCallTimeout
 	var response Response
 	endpoint, err := ReadEndpoint()
 	if err != nil {
@@ -53,14 +61,19 @@ func Call(request Request) (Response, error) {
 	if err := ValidateRequest(request); err != nil {
 		return response, err
 	}
-	conn, err := net.DialTimeout("tcp", endpoint.Address, 5*time.Second)
+	conn, err := net.DialTimeout("tcp", endpoint.Address, timeout)
 	if err != nil {
 		discardStaleEndpoint(endpoint)
 		return response, fmt.Errorf("%w: %w", ErrDaemonStopped, err)
 	}
 	defer conn.Close()
 
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	// The token is written only after the connected socket is bound to the
+	// published daemon, never merely because the advertised PID was alive.
+	if err := verifyConnectedPeer(conn, endpoint); err != nil {
+		return response, fmt.Errorf("refusing to send the IPC token: %w", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return response, err
 	}
 
