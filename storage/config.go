@@ -97,8 +97,10 @@ func GetRetentionDays() int {
 }
 
 // resolveRetentionDays reads the retention window and distinguishes "not set"
-// from "read failed". A missing row (or an unreadable value) means the
-// default; a failed read returns an error and callers must skip enforcement.
+// from "unreadable". A missing row means the default. A stored value that does
+// not parse or is out of range is an error, not the default: falling back to
+// the default would let EnforceRetention irreversibly prune the history down to
+// 7 days. The setter clamps, so values written through the app are always valid.
 func resolveRetentionDays() (int, error) {
 	value, err := GetConfig(configKeyRetentionDays)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -108,8 +110,12 @@ func resolveRetentionDays() (int, error) {
 		return 0, err
 	}
 	days, perr := strconv.Atoi(strings.TrimSpace(value))
-	if perr != nil || days < MinRetentionDays || days > MaxRetentionDays {
-		return DefaultRetentionDays, nil
+	if perr != nil {
+		return 0, fmt.Errorf("invalid %s value %q: %w", configKeyRetentionDays, value, perr)
+	}
+	if days < MinRetentionDays || days > MaxRetentionDays {
+		return 0, fmt.Errorf("invalid %s value %d: must be between %d and %d",
+			configKeyRetentionDays, days, MinRetentionDays, MaxRetentionDays)
 	}
 	return days, nil
 }

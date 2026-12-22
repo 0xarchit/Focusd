@@ -200,7 +200,14 @@ func BackupTrackingDatabase() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return snapshotDatabase(filepath.Join(dir, "focusd-"+id+".db"))
+	path, err := snapshotDatabase(filepath.Join(dir, "focusd-"+id+".db"))
+	if err != nil {
+		return "", err
+	}
+	if err := pruneResetBackups(path); err != nil {
+		log.Printf("WARN: could not prune older reset backups: %v", err)
+	}
+	return path, nil
 }
 
 func snapshotDatabase(dest string) (string, error) {
@@ -367,6 +374,15 @@ func Migrate() error {
 
 	if migrated {
 		log.Printf("INFO: migrated database to schema v%d (backup: %s)", schemaVersion, backupPath)
+	}
+
+	// The migration committed, so the backup from this run is the recovery
+	// point; older attempts are superseded. A failure above returns before
+	// this point and keeps every backup.
+	if backupPath != "" {
+		if err := pruneMigrationBackups(backupPath); err != nil {
+			log.Printf("WARN: could not prune older migration backups: %v", err)
+		}
 	}
 	return nil
 }

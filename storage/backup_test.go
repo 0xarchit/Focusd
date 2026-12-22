@@ -1,0 +1,181 @@
+package storage
+
+import (
+	"bytes"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeBackupFixture(t *testing.T, path string, mod time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("stale backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mod, mod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func migrationBackups(dir string) []string {
+	matches, _ := filepath.Glob(filepath.Join(dir, "focusd", "focusd.db.*pre-v3"))
+	return matches
+}
+
+// TestMigrateSuccessPrunesOlderBackups pins the success path: once a migration
+// commits, only its verified backup survives; the copies from earlier
+// attempts are deleted.
+func TestMigrateSuccessPrunesOlderBackups(t *testing.T) {
+	dir := setupStorageEnv(t)
+	createLegacySchema(t)
+	seedLegacyRows(t)
+
+	now := time.Now()
+	var stale []string
+	for i := 0; i < 3; i++ {
+		path := filepath.Join(dir, "focusd", fmt.Sprintf("focusd.db.%032x.pre-v3", i+1))
+		writeBackupFixture(t, path, now.Add(-time.Duration(i+1)*time.Hour))
+		stale = append(stale, path)
+	}
+
+	if err := Migrate(); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	matches := migrationBackups(dir)
+	if len(matches) != 1 {
+		t.Fatalf("migration backups after success = %v; want exactly one", matches)
+	}
+	for _, old := range stale {
+		if _, err := os.Stat(old); !os.IsNotExist(err) {
+			t.Errorf("stale backup %s survived a successful migration", old)
+		}
+	}
+	content, err := os.ReadFile(matches[0])
+	if err != nil || !bytes.HasPrefix(content, []byte("SQLite format 3\x00")) {
+		t.Fatalf("kept backup is not a database: %v", err)
+	}
+	check, err := sql.Open("sqlite", matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Close()
+	var result string
+	if err := check.QueryRow(`PRAGMA integrity_check`).Scan(&result); err != nil || result != "ok" {
+		t.Errorf("kept backup integrity = %q, %v; want ok", result, err)
+	}
+}
+
+// TestMigrateFailurePreservesBackups pins the failure path: a migration that
+// aborts must keep every backup, including its own, because one of them may be
+// the only recovery copy.
+func TestMigrateFailurePreservesBackups(t *testing.T) {
+	dir := setupStorageEnv(t)
+	createLegacySchema(t)
+	seedLegacyRows(t)
+	stale := filepath.Join(dir, "focusd", "focusd.db."+strings.Repeat("a", 32)+".pre-v3")
+	writeBackupFixture(t, stale, time.Now().Add(-time.Hour))
+	// The rebuild creates apps_daily_v3; a view with that name makes it fail
+	// after the backup has been written.
+	if _, err := db.Exec(`CREATE VIEW apps_daily_v3 AS SELECT 1 AS x`); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Migrate()
+	if err == nil {
+		t.Fatal("migration unexpectedly succeeded")
+	}
+	if !strings.Contains(err.Error(), "backup kept at") {
+		t.Errorf("failure %q does not tell the user where the backup is", err)
+	}
+
+	matches := migrationBackups(dir)
+	if len(matches) != 2 {
+		t.Fatalf("backups after a failed migration = %v; want the pre-existing copy and the new one", matches)
+	}
+	if _, statErr := os.Stat(stale); statErr != nil {
+		t.Errorf("pre-existing backup was removed by a failed migration: %v", statErr)
+	}
+	for _, match := range matches {
+		if info, statErr := os.Stat(match); statErr != nil || info.Size() == 0 {
+			t.Errorf("backup %s is missing or empty", match)
+		}
+	}
+}
+
+// TestMigrateWithoutNewBackupKeepsExistingCopy pins that pruning never runs
+// without a newer verified copy: a no-op migration leaves the only backup
+// alone.
+func TestMigrateWithoutNewBackupKeepsExistingCopy(t *testing.T) {
+	dir := setupStorageEnv(t)
+	only := filepath.Join(dir, "focusd", "focusd.db."+strings.Repeat("b", 32)+".pre-v3")
+	writeBackupFixture(t, only, time.Now().Add(-time.Hour))
+
+	if err := Migrate(); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if _, err := os.Stat(only); err != nil {
+		t.Fatalf("the only backup was deleted without a newer verified copy: %v", err)
+	}
+}
+
+// TestResetBackupsAreCapped pins that backups/ is bounded: repeated history
+// resets keep at most resetBackupLimit files and never the one just written.
+func TestResetBackupsAreCapped(t *testing.T) {
+	setupStorageEnv(t)
+
+	var paths []string
+	for i := 0; i < resetBackupLimit+3; i++ {
+		path, err := BackupTrackingDatabase()
+		if err != nil {
+			t.Fatalf("backup %d failed: %v", i, err)
+		}
+		paths = append(paths, path)
+	}
+
+	matches, err := filepath.Glob(filepath.Join(os.Getenv("APPDATA"), "focusd", "backups", "focusd-*.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != resetBackupLimit {
+		t.Errorf("reset backups = %d (%v); want %d", len(matches), matches, resetBackupLimit)
+	}
+	if _, err := os.Stat(paths[len(paths)-1]); err != nil {
+		t.Errorf("the newest reset backup was pruned: %v", err)
+	}
+}
+
+// TestBackupPruneAlwaysKeepsVerifiedCopy pins that the copy just verified wins
+// over timestamp ordering: even with the oldest mtime it is kept, together
+// with the newest other copy.
+func TestBackupPruneAlwaysKeepsVerifiedCopy(t *testing.T) {
+	dir := setupStorageEnv(t)
+	backupDir := filepath.Join(dir, "focusd", "backups")
+	now := time.Now()
+	keep := filepath.Join(backupDir, "focusd-keep.db")
+	old := filepath.Join(backupDir, "focusd-old.db")
+	newest := filepath.Join(backupDir, "focusd-newest.db")
+	writeBackupFixture(t, keep, now.Add(-3*time.Hour))
+	writeBackupFixture(t, old, now.Add(-2*time.Hour))
+	writeBackupFixture(t, newest, now.Add(-time.Hour))
+
+	if err := pruneResetBackups(keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("verified copy was pruned: %v", err)
+	}
+	if _, err := os.Stat(newest); err != nil {
+		t.Errorf("newest other copy was pruned: %v", err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("oldest copy survived the cap: %v", err)
+	}
+}

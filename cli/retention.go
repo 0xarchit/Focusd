@@ -17,7 +17,12 @@ func runRetentionStatus() {
 
 	days := storage.GetRetentionDays()
 	ui.PrintInfo(fmt.Sprintf("Data retention: %d days", days))
-	fmt.Printf("Data older than %d days is automatically deleted.\n", days)
+	if reason := storage.RetentionHoldReason(); reason != "" {
+		ui.PrintWarn(fmt.Sprintf("Automatic deletion is paused: %s.", reason))
+		fmt.Println("Review the pending cleanup in the TUI to resume automatic deletion.")
+	} else {
+		fmt.Printf("Data older than %d days is automatically deleted.\n", days)
+	}
 	fmt.Printf("Allowed range: %d-%d days. Default: %d days.\n",
 		storage.MinRetentionDays, storage.MaxRetentionDays, storage.DefaultRetentionDays)
 }
@@ -30,7 +35,7 @@ func runRetentionSet(daysStr string) {
 	defer storage.Close()
 
 	days, err := strconv.Atoi(daysStr)
-	if err != nil {
+	if err != nil || days < storage.MinRetentionDays || days > storage.MaxRetentionDays {
 		ui.PrintError(fmt.Sprintf("Invalid number of days. Please provide a number between %d and %d.",
 			storage.MinRetentionDays, storage.MaxRetentionDays))
 		os.Exit(1)
