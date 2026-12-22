@@ -351,3 +351,38 @@ func TestFlushStillSucceedsWhenPersistenceWorks(t *testing.T) {
 		t.Fatalf("flush = %+v; want success", response)
 	}
 }
+
+// TestControllerDefersStopWhileResetRuns pins L37: a stop that arrives during
+// a reset is acknowledged and applied after the reset finishes instead of being
+// rejected (and then force-killed by the CLI mid-backup).
+func TestControllerDefersStopWhileResetRuns(t *testing.T) {
+	c := testController(t)
+	c.busy = true
+
+	response := c.handle(controllerCommand("stop"))
+	if !response.OK || response.State != "deferred" || !c.pendingStop {
+		t.Fatalf("stop during reset = %+v pending=%v; want a deferred acknowledgement", response, c.pendingStop)
+	}
+	c.pendingStop = false
+	if response := c.handle(controllerCommand("flush")); response.OK || response.State != "busy" {
+		t.Fatalf("flush bypassed the reset worker: %+v", response)
+	}
+}
+
+// TestDeferredStopRepliesThenCancels pins that the deferred acknowledgement
+// reaches the client before the daemon starts shutting down.
+func TestDeferredStopRepliesThenCancels(t *testing.T) {
+	c := testController(t)
+	c.busy = true
+	go func() { queued := <-c.requests; c.processRequest(queued) }()
+
+	response := c.tracker.SubmitRequest(controllerCommand("stop"))
+	if !response.OK || response.State != "deferred" {
+		t.Fatalf("deferred stop acknowledgement lost: %+v", response)
+	}
+	select {
+	case <-c.tracker.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("deferred stop did not cancel the controller")
+	}
+}

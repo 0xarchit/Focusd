@@ -41,7 +41,11 @@ func LoadPomodoroStateRaw() (*PomodoroState, string) {
 	dataStr, err := storage.GetConfig("pomodoro_state")
 	if err == nil && dataStr != "" {
 		if err := json.Unmarshal([]byte(dataStr), state); err != nil {
+			// A partial decode can leave Active set from a corrupt record and
+			// block every later start. Report a clean default, but keep the raw
+			// text so the next CAS write replaces the corrupt record.
 			log.Printf("WARN: failed to parse pomodoro state: %v", err)
+			return &PomodoroState{Duration: defaultPomodoroMinutes}, dataStr
 		}
 		return state, dataStr
 	}
@@ -146,11 +150,14 @@ func GetPomodoroStatus() (active bool, remaining time.Duration, total int) {
 
 	remaining = currentPomodoroRemaining(state)
 
+	// tui/focus.go divides by total, so never hand out zero or an
+	// overflowing duration from a corrupt record.
+	total = min(max(state.Duration, 1), MaxPomodoroMinutes)
 	if remaining <= 0 {
-		return true, 0, state.Duration
+		return true, 0, total
 	}
 
-	return true, remaining, state.Duration
+	return true, remaining, total
 }
 
 // CheckPomodoroAndNotify completes an expired timer. The completion is

@@ -351,7 +351,7 @@ func performUpdate(version string) error {
 
 func prepareUpdateProcesses() (func() error, error) {
 	endpoint, err := updateEndpoint()
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) || errors.Is(err, coreapi.ErrDaemonStopped) {
 		siblingDirectory, dirErr := daemonDirectory()
 		if dirErr != nil {
 			return nil, dirErr

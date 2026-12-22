@@ -197,3 +197,17 @@ func TestUpdateWithoutEndpointDoesNotTreatCountFailureAsStopped(t *testing.T) {
 		t.Fatal("count failure was treated as no daemon")
 	}
 }
+
+func TestUpdateWithStaleEndpointDoesNotAbort(t *testing.T) {
+	originalEndpoint, originalCount := updateEndpoint, updateCount
+	t.Cleanup(func() { updateEndpoint, updateCount = originalEndpoint, originalCount })
+	updateEndpoint = func() (coreapi.Endpoint, error) { return coreapi.Endpoint{}, coreapi.ErrDaemonStopped }
+	updateCount = func(string, string) (int, error) { return 0, nil }
+	cleanup, err := prepareUpdateProcesses()
+	if err != nil {
+		t.Fatalf("stale endpoint aborted update: %v", err)
+	}
+	if cleanup != nil {
+		t.Fatal("no daemon was running, cleanup must be nil")
+	}
+}

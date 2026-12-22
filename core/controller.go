@@ -480,6 +480,15 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 		return response
 	}
 	if c.busy {
+		if request.Command == "stop" {
+			// A reset owns the database. Acknowledge the stop and let
+			// processRequest cancel the daemon once the reset has finished,
+			// instead of aborting a backup or killing the process.
+			c.pendingStop = true
+			response.OK = true
+			response.State = "deferred"
+			return response
+		}
 		response.State = "busy"
 		response.Error = "tracking database operation is running"
 		return response

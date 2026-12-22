@@ -3,6 +3,7 @@ package coreapi
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -10,6 +11,10 @@ import (
 )
 
 const IPCAddress = "127.0.0.1:48321"
+
+// ErrDaemonStopped reports discovery that no live daemon owns. Callers treat it
+// as "not running" instead of an unknown failure.
+var ErrDaemonStopped = errors.New("focusd daemon is not running")
 
 func SendIPCCmd(cmd string) bool {
 	response, err := Call(Request{Command: cmd})
@@ -22,6 +27,10 @@ func Call(request Request) (Response, error) {
 	endpoint, err := ReadEndpoint()
 	if err != nil {
 		return response, err
+	}
+	if err := verifyEndpointProcess(endpoint); err != nil {
+		discardStaleEndpoint(endpoint)
+		return response, fmt.Errorf("%w: %w", ErrDaemonStopped, err)
 	}
 	token, err := loadIPCToken()
 	if err != nil {
@@ -46,7 +55,8 @@ func Call(request Request) (Response, error) {
 	}
 	conn, err := net.DialTimeout("tcp", endpoint.Address, 5*time.Second)
 	if err != nil {
-		return response, err
+		discardStaleEndpoint(endpoint)
+		return response, fmt.Errorf("%w: %w", ErrDaemonStopped, err)
 	}
 	defer conn.Close()
 
@@ -67,6 +77,13 @@ func Call(request Request) (Response, error) {
 		return response, &RPCError{Response: response}
 	}
 	return response, nil
+}
+
+// discardStaleEndpoint removes discovery only while it still describes the
+// endpoint that just failed. A daemon that restarted in the meantime published
+// a new generation and keeps its own file.
+func discardStaleEndpoint(endpoint Endpoint) {
+	_ = RemoveEndpoint(endpoint.Generation)
 }
 
 // IPCCommandNeedsToken reports whether a command mutates daemon state and must

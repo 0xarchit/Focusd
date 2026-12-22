@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"focusd/coreapi"
 	"focusd/system"
@@ -69,10 +70,50 @@ func startDaemonProcess() error {
 	return nil
 }
 
+const (
+	stopRetryWindow   = 30 * time.Second
+	stopRetryInterval = 250 * time.Millisecond
+)
+
+// stopDaemon asks the daemon to stop. A busy reply means a reset owns the
+// database; the daemon will accept the stop when it finishes, so retry for a
+// bounded period instead of killing it mid-backup. Any other daemon rejection
+// (failed or guarded) is final, and only a transport error means the daemon may
+// be unreachable.
+func stopDaemon(call func(coreapi.Request) (coreapi.Response, error), now func() time.Time, wait func(time.Duration)) (coreapi.Response, error) {
+	deadline := now().Add(stopRetryWindow)
+	for {
+		response, err := call(coreapi.Request{Command: "stop"})
+		if err == nil {
+			return response, nil
+		}
+		var rpcError *coreapi.RPCError
+		if !errors.As(err, &rpcError) {
+			return response, err
+		}
+		if rpcError.Response.State != "busy" || !now().Before(deadline) {
+			return rpcError.Response, err
+		}
+		wait(stopRetryInterval)
+	}
+}
+
 func runStop() {
-	if coreapi.SendIPCCmd("stop") {
-		ui.PrintOK("focusd stopped gracefully")
+	response, stopErr := stopDaemon(coreapi.Call, time.Now, time.Sleep)
+	if stopErr == nil {
+		if response.State == "deferred" {
+			ui.PrintInfo("focusd is finishing a database operation; it will stop when that completes.")
+		} else {
+			ui.PrintOK("focusd stopped gracefully")
+		}
 		return
+	}
+	var rpcError *coreapi.RPCError
+	if errors.As(stopErr, &rpcError) {
+		// The daemon answered and refused (or could not safely finish) the
+		// stop. Never force-kill it: that would abort a running backup.
+		ui.PrintError(fmt.Sprintf("focusd did not stop: %s", rpcError.Error()))
+		os.Exit(1)
 	}
 	dir, err := daemonDirectory()
 	if err != nil {

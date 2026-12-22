@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"focusd/coreapi"
 	"focusd/system"
@@ -35,6 +36,13 @@ func CheckPomodoroCompletion() {
 	coreapi.CheckPomodoroAndNotify(pomodoroNotify)
 }
 
+// Timer IPC is a variable so tests can simulate a stale endpoint and a daemon
+// rejection without a live daemon.
+var (
+	pomodoroEndpoint = coreapi.ReadEndpoint
+	pomodoroCall     = coreapi.Call
+)
+
 // ChangePomodoro routes active-daemon writes through its clock controller and
 // owns the profile while changing a timer with the daemon stopped.
 func ChangePomodoro(start bool, minutes int) error {
@@ -42,15 +50,23 @@ func ChangePomodoro(start bool, minutes int) error {
 	if start {
 		command = "timer-start"
 	}
-	if _, err := coreapi.ReadEndpoint(); err == nil {
-		response, err := coreapi.Call(coreapi.Request{Command: command, DurationMinutes: minutes})
-		if err != nil {
+	if _, err := pomodoroEndpoint(); err == nil {
+		response, err := pomodoroCall(coreapi.Request{Command: command, DurationMinutes: minutes})
+		if err == nil {
+			if !response.OK {
+				return fmt.Errorf("%s", response.Error)
+			}
+			return nil
+		}
+		var rpcError *coreapi.RPCError
+		if errors.As(err, &rpcError) {
+			// The daemon answered and refused the change; keep its message
+			// instead of writing the timer behind its back.
 			return err
 		}
-		if !response.OK {
-			return fmt.Errorf("%s", response.Error)
-		}
-		return nil
+		// The endpoint is stale or unreachable, so no daemon owns the timer.
+		// Fall through to the offline path, which must acquire the profile
+		// lock before writing.
 	}
 	profileLock, err := system.AcquireProfileLock()
 	if err != nil {

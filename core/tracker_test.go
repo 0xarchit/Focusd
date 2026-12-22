@@ -576,3 +576,43 @@ func TestHandleIPCConnectionAcceptsSmallRequest(t *testing.T) {
 	}
 	<-done
 }
+
+// TestHandleIPCConnectionRepliesAfterSlowController pins M7: the read deadline
+// must not cover the controller's work, or a reply is lost after the command
+// was already applied.
+func TestHandleIPCConnectionRepliesAfterSlowController(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+
+	c := testController(t)
+	original := ipcConnectionTimeout
+	ipcConnectionTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { ipcConnectionTimeout = original })
+
+	go func() {
+		queued := <-c.requests
+		// Longer than the read deadline, like a controller doing SQLite work.
+		time.Sleep(3 * ipcConnectionTimeout)
+		queued.reply <- c.handle(queued.request)
+	}()
+	done := make(chan struct{})
+	go func() {
+		c.tracker.handleIPCConnection(server)
+		close(done)
+	}()
+
+	request := controllerCommand("status")
+	data, _ := json.Marshal(request)
+	if _, err := client.Write(append(data, '\n')); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	response, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reply lost after a slow controller: %v", err)
+	}
+	var parsed coreapi.Response
+	if err := json.Unmarshal([]byte(strings.TrimSpace(response)), &parsed); err != nil || !parsed.OK || parsed.RequestID != request.RequestID {
+		t.Errorf("invalid reply: %s", response)
+	}
+	<-done
+}

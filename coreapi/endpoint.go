@@ -65,6 +65,25 @@ func PublishEndpoint(endpoint Endpoint) error {
 	return system.WritePrivateFileAtomic(path, func(writer io.Writer) error { return json.NewEncoder(writer).Encode(endpoint) })
 }
 
+// readEndpointOwner resolves the image identity of a process. It is a
+// variable so tests can simulate peers without spawning a daemon.
+var readEndpointOwner = presenceProcessIdentity
+
+// verifyEndpointProcess confirms the published endpoint still belongs to the
+// process that wrote it. Discovery is only removed on a clean daemon exit, so
+// after a crash or forced kill the port can belong to any local process; the
+// long-lived IPC token must never be sent there.
+func verifyEndpointProcess(endpoint Endpoint) error {
+	exePath, _, err := readEndpointOwner(endpoint.PID)
+	if err != nil {
+		return fmt.Errorf("daemon process %d is not running: %w", endpoint.PID, err)
+	}
+	if exePath == "" || !strings.EqualFold(filepath.Clean(exePath), filepath.Clean(endpoint.ExePath)) {
+		return fmt.Errorf("daemon process %d does not own the published endpoint", endpoint.PID)
+	}
+	return nil
+}
+
 // ReadEndpoint validates discovery before any connection can leave loopback.
 func ReadEndpoint() (Endpoint, error) {
 	var endpoint Endpoint

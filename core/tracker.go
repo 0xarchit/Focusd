@@ -887,9 +887,15 @@ func (t *Tracker) startIPCOnPort(listener net.Listener) {
 
 const maxIPCLineBytes = coreapi.MaxIPCBytes
 
+// ipcConnectionTimeout bounds each IPC read and write separately. The
+// controller runs requests inline and can spend longer than this persisting
+// tracking data, so one absolute connection deadline would drop the reply
+// after the command had already been applied.
+var ipcConnectionTimeout = 3 * time.Second
+
 func (t *Tracker) handleIPCConnection(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(ipcConnectionTimeout))
 	request, err := coreapi.ReadRequest(conn)
 	if err != nil {
 		return
@@ -898,5 +904,6 @@ func (t *Tracker) handleIPCConnection(conn net.Conn) {
 		return
 	}
 	response := t.SubmitRequest(request)
+	_ = conn.SetWriteDeadline(time.Now().Add(ipcConnectionTimeout))
 	_ = coreapi.WriteResponse(conn, response)
 }
