@@ -147,9 +147,12 @@ func runStop() {
 	}
 	var rpcError *coreapi.RPCError
 	if errors.As(stopErr, &rpcError) {
-		// The daemon answered and refused (or could not safely finish) the
-		// stop. Never force-kill it: that would abort a running backup.
-		ui.PrintError(fmt.Sprintf("focusd did not stop: %s", rpcError.Error()))
+		switch rpcError.Response.State {
+		case "failed", "guarded":
+			ui.PrintError(fmt.Sprintf("Focusd is shutting down with a warning: %s", rpcError.Error()))
+		default:
+			ui.PrintError(fmt.Sprintf("focusd did not stop: %s", rpcError.Error()))
+		}
 		os.Exit(1)
 	}
 	if errors.Is(stopErr, errDaemonStillRunning) {

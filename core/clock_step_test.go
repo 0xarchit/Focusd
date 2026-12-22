@@ -21,15 +21,16 @@ func TestWallClockStepMatrix(t *testing.T) {
 	// time is supplied explicitly, as the monotonic clock measures it.
 	start := time.Unix(1_800_000_000, 500_000_000)
 	steps := []struct {
-		name string
-		step time.Duration
+		name        string
+		step        time.Duration
+		wantSeconds int
 	}{
-		{"none", 0},
-		{"forward +1.4s", 1400 * time.Millisecond},
-		{"forward +2.3s", 2300 * time.Millisecond},
-		{"backward -2s", -2 * time.Second},
-		{"backward -121s", -121 * time.Second},
-		{"forward +6.6h", 6*time.Hour + 36*time.Minute},
+		{"none", 0, 600},
+		{"forward +1.4s", 1400 * time.Millisecond, 601},
+		{"forward +2.3s", 2300 * time.Millisecond, 602},
+		{"backward -2s", -2 * time.Second, 598},
+		{"backward -121s", -121 * time.Second, 600},
+		{"forward +6.6h", 6*time.Hour + 36*time.Minute, 600},
 	}
 	for _, tc := range steps {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,6 +47,9 @@ func TestWallClockStepMatrix(t *testing.T) {
 			// The fix: the stored boundaries win, and a jump larger than the
 			// clock guard tolerates is rebased on the real elapsed time.
 			billed := int(reconcileWallSeconds(wallSeconds, elapsed))
+			if billed != tc.wantSeconds {
+				t.Fatalf("billed duration = %d seconds; want %d", billed, tc.wantSeconds)
+			}
 
 			t.Logf("wall=%+ds elapsed=%ds | old: duration=%ds delta=%+d accepted=%t | fixed: billed=%ds error=%+ds",
 				wallSeconds, monotonicSeconds, monotonicSeconds, delta, accepted, billed, int64(billed)-monotonicSeconds)

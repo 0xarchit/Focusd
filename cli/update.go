@@ -351,27 +351,19 @@ func performUpdate(version string) error {
 
 func prepareUpdateProcesses() (func() error, error) {
 	endpoint, err := updateEndpoint()
-	if os.IsNotExist(err) || errors.Is(err, coreapi.ErrDaemonStopped) {
-		siblingDirectory, dirErr := daemonDirectory()
-		if dirErr != nil {
-			return nil, dirErr
-		}
-		for _, directory := range []string{siblingDirectory, system.GetInstallDir()} {
-			if directory == "" {
-				continue
-			}
-			count, countErr := updateCount(system.DaemonProcessName, directory)
-			if countErr != nil || count > 0 {
-				return nil, fmt.Errorf("cannot verify running daemon before update: %v", countErr)
-			}
-		}
-		return nil, nil
+	if os.IsNotExist(err) {
+		return nil, verifyNoUpdateDaemon("")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read daemon identity: %w", err)
 	}
 	request := coreapi.Request{Command: "shutdown-clients", Generation: endpoint.Generation}
 	if _, err := updateRPC(request); err != nil {
+		if errors.Is(err, coreapi.ErrDaemonStopped) || os.IsNotExist(err) {
+			if _, err := updateEndpoint(); os.IsNotExist(err) {
+				return nil, verifyNoUpdateDaemon(filepath.Dir(endpoint.ExePath))
+			}
+		}
 		return nil, fmt.Errorf("request terminal cleanup: %w", err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -413,4 +405,24 @@ func prepareUpdateProcesses() (func() error, error) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return restart, nil
+}
+
+func verifyNoUpdateDaemon(previousDirectory string) error {
+	siblingDirectory, err := daemonDirectory()
+	if err != nil {
+		return err
+	}
+	for _, directory := range []string{siblingDirectory, system.GetInstallDir(), previousDirectory} {
+		if directory == "" {
+			continue
+		}
+		count, err := updateCount(system.DaemonProcessName, directory)
+		if err != nil {
+			return fmt.Errorf("verify daemon before update: %w", err)
+		}
+		if count > 0 {
+			return fmt.Errorf("cannot verify shutdown of running Focusd daemon in %s", directory)
+		}
+	}
+	return nil
 }

@@ -9,6 +9,7 @@ import (
 func TestIsBusyError(t *testing.T) {
 	busy := []error{
 		errors.New("SQLITE_BUSY: database is locked"),
+		errors.New("database is locked (517) (SQLITE_BUSY_SNAPSHOT)"),
 		errors.New("database table is locked"),
 		errors.New("database is locked (5) (SQLITE_BUSY)"),
 	}

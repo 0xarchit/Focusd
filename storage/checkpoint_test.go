@@ -267,10 +267,9 @@ func TestWriteCheckpointReportsRejectedSlice(t *testing.T) {
 	}
 }
 
-// TestWriteCheckpointRetriesBusySnapshot pins L14: a checkpoint transaction
-// that read before another connection committed gets SQLITE_BUSY_SNAPSHOT,
-// which busy_timeout does not retry.
-func TestWriteCheckpointRetriesBusySnapshot(t *testing.T) {
+// TestWriteCheckpointRetriesBusyWriter verifies the real transaction retries
+// after a competing writer releases its lock.
+func TestWriteCheckpointRetriesBusyWriter(t *testing.T) {
 	dir := setupStorageEnv(t)
 	path := filepath.Join(dir, "focusd", "focusd.db")
 
@@ -301,24 +300,28 @@ func TestWriteCheckpointRetriesBusySnapshot(t *testing.T) {
 	}
 
 	start := time.Now().Add(-time.Hour).Truncate(time.Second)
-	result := make(chan error, 1)
-	go func() { result <- WriteCheckpoint([]*Session{checkpointSession("busy-snapshot", start)}, nil) }()
-
-	// Let the checkpoint read its snapshot and block on its first write, then
-	// make that snapshot stale by committing from the second connection.
-	time.Sleep(100 * time.Millisecond)
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		t.Fatal(err)
-	}
-	committed = true
-
-	select {
-	case err := <-result:
-		if err != nil {
-			t.Fatalf("WriteCheckpoint after a busy snapshot: %v", err)
+	original := checkpointAttempt
+	t.Cleanup(func() { checkpointAttempt = original })
+	attempts := 0
+	checkpointAttempt = func(sessions []*Session, active *ActiveSessionRecord) error {
+		attempts++
+		err := original(sessions, active)
+		if attempts == 1 {
+			if !isBusyError(err) {
+				t.Fatalf("first checkpoint under the writer lock = %v; want SQLITE_BUSY", err)
+			}
+			if _, commitErr := conn.ExecContext(ctx, `COMMIT`); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			committed = true
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("WriteCheckpoint hung")
+		return err
+	}
+	if err := WriteCheckpoint([]*Session{checkpointSession("busy-snapshot", start)}, nil); err != nil {
+		t.Fatalf("WriteCheckpoint after a busy writer: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("checkpoint attempts = %d; want the conflict and one retry", attempts)
 	}
 
 	var count int

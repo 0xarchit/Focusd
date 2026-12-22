@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"focusd/core"
 	"focusd/coreapi"
@@ -28,10 +27,12 @@ func runStatus() {
 		stateErr = json.Unmarshal(response.Data, &daemon)
 		coreapi.SendIPCCmd("flush")
 	}
-	// A stale endpoint is a stopped daemon, not an unknown state: Call has
-	// already verified the peer and discarded discovery that nobody owns.
-	if _, err := coreapi.ReadEndpoint(); os.IsNotExist(err) || errors.Is(stateErr, coreapi.ErrDaemonStopped) {
-		stateErr = nil
+	// Discovery may now describe a replacement daemon. Only absence
+	// confirms that the failed status request should be shown as stopped.
+	if !isRunning {
+		if _, err := coreapi.ReadEndpoint(); os.IsNotExist(err) {
+			stateErr = nil
+		}
 	}
 
 	// Finish an expired timer only while this user's daemon is stopped: a

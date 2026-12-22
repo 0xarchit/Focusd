@@ -100,7 +100,7 @@ func knownDownloadsPath() (string, error) {
 }
 
 func resolveDownloadsDir(known func() (string, error), profile string) (string, error) {
-	if path, err := known(); err == nil && path != "" {
+	if path, err := known(); err == nil && filepath.IsAbs(path) && !strings.HasPrefix(filepath.VolumeName(path), `\\`) {
 		return path, nil
 	}
 	if profile == "" {

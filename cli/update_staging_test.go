@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -199,15 +200,48 @@ func TestUpdateWithoutEndpointDoesNotTreatCountFailureAsStopped(t *testing.T) {
 }
 
 func TestUpdateWithStaleEndpointDoesNotAbort(t *testing.T) {
-	originalEndpoint, originalCount := updateEndpoint, updateCount
-	t.Cleanup(func() { updateEndpoint, updateCount = originalEndpoint, originalCount })
-	updateEndpoint = func() (coreapi.Endpoint, error) { return coreapi.Endpoint{}, coreapi.ErrDaemonStopped }
-	updateCount = func(string, string) (int, error) { return 0, nil }
-	cleanup, err := prepareUpdateProcesses()
-	if err != nil {
-		t.Fatalf("stale endpoint aborted update: %v", err)
-	}
-	if cleanup != nil {
-		t.Fatal("no daemon was running, cleanup must be nil")
+	for _, tc := range []struct {
+		name        string
+		replacement bool
+		count       int
+	}{
+		{name: "daemon gone"},
+		{name: "replacement discovery", replacement: true},
+		{name: "previous directory still running", count: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalEndpoint, originalCount, originalRPC := updateEndpoint, updateCount, updateRPC
+			t.Cleanup(func() { updateEndpoint, updateCount, updateRPC = originalEndpoint, originalCount, originalRPC })
+			previousDir := t.TempDir()
+			endpoint := coreapi.Endpoint{Generation: "stale", ExePath: filepath.Join(previousDir, "focusd_daemon.exe")}
+			reads := 0
+			updateEndpoint = func() (coreapi.Endpoint, error) {
+				reads++
+				if reads == 1 {
+					return endpoint, nil
+				}
+				if tc.replacement {
+					endpoint.Generation = "replacement"
+					return endpoint, nil
+				}
+				return coreapi.Endpoint{}, os.ErrNotExist
+			}
+			updateRPC = func(req coreapi.Request) (coreapi.Response, error) {
+				if req.Command != "shutdown-clients" || req.Generation != "stale" {
+					t.Fatalf("unexpected update request: %+v", req)
+				}
+				return coreapi.Response{}, coreapi.ErrDaemonStopped
+			}
+			updateCount = func(_, dir string) (int, error) {
+				if dir == previousDir {
+					return tc.count, nil
+				}
+				return 0, nil
+			}
+			cleanup, err := prepareUpdateProcesses()
+			if cleanup != nil || (err != nil) != (tc.replacement || tc.count > 0) {
+				t.Errorf("cleanup set = %t, err = %v", cleanup != nil, err)
+			}
+		})
 	}
 }

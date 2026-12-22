@@ -271,11 +271,10 @@ func tailCells(s string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	out := []rune(s)
-	width := runewidth.StringWidth(s)
-	for width > limit && len(out) > 0 {
-		width -= runewidth.RuneWidth(out[0])
-		out = out[1:]
+	for offset := range s {
+		if lipgloss.Width(s[offset:]) <= limit {
+			return s[offset:]
+		}
 	}
-	return string(out)
+	return ""
 }

@@ -54,6 +54,7 @@ func TestTailCellsKeepsNewestWithinWidth(t *testing.T) {
 		{"abc", 3, "abc"},
 		{"abc", 0, ""},
 		{"日本語", 3, "語"},
+		{"👍🏽abcdefghijklmnop", 16, "abcdefghijklmnop"},
 	}
 	for _, c := range cases {
 		if got := tailCells(c.s, c.limit); got != c.want {

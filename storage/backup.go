@@ -161,7 +161,11 @@ func containsBackup(paths []string, want string) bool {
 // listBackupsNewestFirst returns the existing files matching pattern, newest
 // first. keep, when non-empty, is always placed first no matter its timestamp.
 func listBackupsNewestFirst(pattern, keep string) ([]string, error) {
-	matches, err := filepath.Glob(pattern)
+	dir, namePattern := filepath.Split(pattern)
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -169,19 +173,23 @@ func listBackupsNewestFirst(pattern, keep string) ([]string, error) {
 		path string
 		mod  time.Time
 	}
-	backups := make([]backup, 0, len(matches))
-	for _, match := range matches {
-		info, err := os.Stat(match)
+	backups := make([]backup, 0, len(entries))
+	for _, entry := range entries {
+		matches, err := filepath.Match(namePattern, entry.Name())
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
 			return nil, err
 		}
-		if info.IsDir() {
+		if !matches || !entry.Type().IsRegular() {
 			continue
 		}
-		backups = append(backups, backup{match, info.ModTime()})
+		info, err := entry.Info()
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		backups = append(backups, backup{filepath.Join(dir, entry.Name()), info.ModTime()})
 	}
 	if keep != "" {
 		keep = filepath.Clean(keep)

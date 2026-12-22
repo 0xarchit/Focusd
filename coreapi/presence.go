@@ -266,11 +266,16 @@ func validatePresenceTrustees(dacl *windows.ACL, owner *windows.SID) error {
 	return nil
 }
 
+var errProcessExited = errors.New("process has exited")
+
 func presenceProcessIdentity(pid int) (string, uint64, error) {
 	if pid < 1 || uint64(pid) > uint64(^uint32(0)) {
-		return "", 0, fmt.Errorf("invalid TUI process ID")
+		return "", 0, errProcessExited
 	}
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return "", 0, errProcessExited
+	}
 	if err != nil {
 		return "", 0, err
 	}
@@ -285,7 +290,7 @@ func presenceProcessIdentity(pid int) (string, uint64, error) {
 		return "", 0, err
 	}
 	if exited.LowDateTime != 0 || exited.HighDateTime != 0 {
-		return "", 0, fmt.Errorf("TUI process has exited")
+		return "", 0, errProcessExited
 	}
 	return windows.UTF16ToString(buffer[:size]), uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime), nil
 }

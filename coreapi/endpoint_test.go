@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func testEndpoint(t *testing.T) Endpoint {
@@ -296,7 +299,7 @@ func TestVerifyEndpointProcessMatchesOnlyThePublishedImage(t *testing.T) {
 		t.Fatal("a process at the same PID but another image was trusted")
 	}
 
-	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errors.New("process has exited") }
+	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errProcessExited }
 	if err := verifyEndpointProcess(endpoint); err == nil {
 		t.Fatal("a dead process was trusted")
 	}
@@ -322,7 +325,7 @@ func TestCallNeverSendsTokenToUnverifiedEndpoint(t *testing.T) {
 	}
 	original := readEndpointOwner
 	t.Cleanup(func() { readEndpointOwner = original })
-	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errors.New("process has exited") }
+	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errProcessExited }
 
 	if _, err := Call(Request{Command: "status"}); !errors.Is(err, ErrDaemonStopped) {
 		t.Fatalf("err=%v; want a stopped-daemon error", err)
@@ -341,9 +344,9 @@ func TestCallNeverSendsTokenToUnverifiedEndpoint(t *testing.T) {
 	}
 }
 
-// TestCallDialFailureDiscardsStaleEndpoint pins that discovery whose listener
-// is gone is treated as a stopped daemon, not as an unknown failure.
-func TestCallDialFailureDiscardsStaleEndpoint(t *testing.T) {
+// A refused connection while the published process is alive must preserve
+// discovery so the next command can reach the daemon.
+func TestCallDialFailurePreservesLiveEndpoint(t *testing.T) {
 	setupTempAppData(t)
 	if _, err := EnsureIPCToken(); err != nil {
 		t.Fatal(err)
@@ -361,11 +364,11 @@ func TestCallDialFailureDiscardsStaleEndpoint(t *testing.T) {
 	}
 	trustEndpointProcess(t, endpoint)
 
-	if _, err := Call(Request{Command: "status"}); !errors.Is(err, ErrDaemonStopped) {
-		t.Fatalf("err=%v; want a stopped-daemon error", err)
+	if _, err := Call(Request{Command: "status"}); err == nil || errors.Is(err, ErrDaemonStopped) {
+		t.Fatalf("err=%v; want a transport error without a stopped result", err)
 	}
-	if _, err := ReadEndpoint(); !os.IsNotExist(err) {
-		t.Fatalf("unreachable endpoint kept: %v", err)
+	if got, err := ReadEndpoint(); err != nil || got != endpoint {
+		t.Fatalf("live endpoint changed: %+v, %v", got, err)
 	}
 }
 
@@ -389,7 +392,7 @@ func TestCallKeepsEndpointPublishedByANewerGeneration(t *testing.T) {
 		if err := PublishEndpoint(newer); err != nil {
 			return "", 0, err
 		}
-		return "", 0, errors.New("old process has exited")
+		return "", 0, errProcessExited
 	}
 
 	if _, err := Call(Request{Command: "status"}); !errors.Is(err, ErrDaemonStopped) {
@@ -620,7 +623,7 @@ func TestProbeDaemonClassifiesDiscovery(t *testing.T) {
 	if got := ProbeDaemon(); got != DaemonAlive {
 		t.Fatalf("verified process: got %v; want DaemonAlive", got)
 	}
-	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errors.New("process has exited") }
+	readEndpointOwner = func(int) (string, uint64, error) { return "", 0, errProcessExited }
 	if got := ProbeDaemon(); got != DaemonUnknown {
 		t.Fatalf("unverifiable discovery: got %v; want DaemonUnknown", got)
 	}
@@ -739,5 +742,55 @@ func TestEndpointLockSerializesPublication(t *testing.T) {
 	<-holderDone
 	if err := <-published; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTCPOwnerRowsRetriesWhenTableGrows(t *testing.T) {
+	original := queryTCPOwnerTable
+	t.Cleanup(func() { queryTCPOwnerTable = original })
+	calls := 0
+	queryTCPOwnerTable = func(buffer []byte, size *uint32, _ uint32) syscall.Errno {
+		calls++
+		switch calls {
+		case 1:
+			*size = 4
+			return windows.ERROR_INSUFFICIENT_BUFFER
+		case 2:
+			*size = 28
+			return windows.ERROR_INSUFFICIENT_BUFFER
+		case 3:
+			if len(buffer) != 28 {
+				t.Fatalf("resized buffer length = %d; want 28", len(buffer))
+			}
+			buffer[0], buffer[24] = 1, 42
+			return 0
+		default:
+			t.Fatal("unexpected extra TCP table fetch")
+			return 0
+		}
+	}
+	rows, err := tcpOwnerRows(tcpTableOwnerPIDConnections)
+	if err != nil || len(rows) != 1 || rows[0].OwningPID != 42 {
+		t.Fatalf("TCP table rows = %+v, %v", rows, err)
+	}
+}
+
+func TestCallCannotVerifyDaemonPreservesDiscovery(t *testing.T) {
+	setupTempAppData(t)
+	endpoint := testEndpoint(t)
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	original := readEndpointOwner
+	t.Cleanup(func() { readEndpointOwner = original })
+	readEndpointOwner = func(int) (string, uint64, error) {
+		return "", 0, windows.ERROR_ACCESS_DENIED
+	}
+
+	if _, err := Call(Request{Command: "status"}); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, ErrDaemonStopped) {
+		t.Fatalf("unverifiable daemon error = %v", err)
+	}
+	if got, err := ReadEndpoint(); err != nil || got != endpoint {
+		t.Fatalf("discovery changed: %+v, %v", got, err)
 	}
 }

@@ -77,9 +77,12 @@ func sessionSliceID(s *Session) string {
 // error is retried with the shared budget.
 func WriteCheckpoint(sessions []*Session, active *ActiveSessionRecord) error {
 	return withBusyRetry(func() error {
-		return writeCheckpoint(sessions, active)
+		return checkpointAttempt(sessions, active)
 	})
 }
+
+// checkpointAttempt lets tests release a competing writer after an actual failed attempt.
+var checkpointAttempt = writeCheckpoint
 
 func writeCheckpoint(sessions []*Session, active *ActiveSessionRecord) error {
 	tx, err := db.Begin()

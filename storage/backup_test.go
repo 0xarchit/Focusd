@@ -257,3 +257,53 @@ func TestBackupPruneAlwaysKeepsVerifiedCopy(t *testing.T) {
 		t.Errorf("oldest copy survived the cap: %v", err)
 	}
 }
+
+func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "User[1]")
+	t.Setenv("APPDATA", profile)
+	Close()
+	t.Cleanup(func() { _ = Close() })
+	if err := Init(); err != nil {
+		t.Fatal(err)
+	}
+	var oldest string
+	for i := 0; i < resetBackupLimit; i++ {
+		path, err := BackupTrackingDatabase()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			oldest = path
+			past := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(path, past, past); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	stage := filepath.Join(filepath.Dir(oldest), ".focusd-snapshot-123.tmp")
+	writeBackupFixture(t, stage, time.Now())
+	if count, err := RetainedBackupCount(); err != nil || count != resetBackupLimit {
+		t.Fatalf("backup count before prune = %d, %v", count, err)
+	}
+	latest, err := BackupTrackingDatabase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := RetainedBackupCount(); err != nil || count != resetBackupLimit {
+		t.Fatalf("backup count after prune = %d, %v", count, err)
+	}
+	for _, removed := range []string{oldest, stage} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be removed: %v", removed, err)
+		}
+	}
+	backup, err := sql.Open("sqlite", readOnlyURI(latest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var integrity string
+	if err := backup.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("published backup integrity = %q, %v", integrity, err)
+	}
+}

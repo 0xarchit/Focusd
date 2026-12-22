@@ -3,6 +3,7 @@ package coreapi
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"focusd/system"
@@ -113,11 +115,17 @@ var readEndpointOwner = presenceProcessIdentity
 // long-lived IPC token must never be sent there.
 func verifyEndpointProcess(endpoint Endpoint) error {
 	exePath, _, err := readEndpointOwner(endpoint.PID)
-	if err != nil {
-		return fmt.Errorf("daemon process %d is not running: %w", endpoint.PID, err)
+	if errors.Is(err, errProcessExited) {
+		return fmt.Errorf("%w: process %d has exited", ErrDaemonStopped, endpoint.PID)
 	}
-	if exePath == "" || !strings.EqualFold(filepath.Clean(exePath), filepath.Clean(endpoint.ExePath)) {
-		return fmt.Errorf("daemon process %d does not own the published endpoint", endpoint.PID)
+	if err != nil {
+		return fmt.Errorf("inspect daemon process %d: %w", endpoint.PID, err)
+	}
+	if exePath == "" {
+		return fmt.Errorf("daemon process %d image is unavailable", endpoint.PID)
+	}
+	if !strings.EqualFold(filepath.Clean(exePath), filepath.Clean(endpoint.ExePath)) {
+		return fmt.Errorf("%w: process %d has a different image", ErrDaemonStopped, endpoint.PID)
 	}
 	return nil
 }
@@ -303,32 +311,50 @@ var (
 	procGetExtendedTCPTable = iphlpapi.NewProc("GetExtendedTcpTable")
 )
 
+// queryTCPOwnerTable returns the Windows API status, which is separate from
+// the thread's last-error value.
+var queryTCPOwnerTable = func(buffer []byte, size *uint32, tableClass uint32) syscall.Errno {
+	var ptr *byte
+	if len(buffer) != 0 {
+		ptr = &buffer[0]
+	}
+	status, _, _ := procGetExtendedTCPTable.Call(uintptr(unsafe.Pointer(ptr)), uintptr(unsafe.Pointer(size)), 0, uintptr(windows.AF_INET), uintptr(tableClass), 0)
+	return syscall.Errno(status)
+}
+
 // tcpOwnerRows returns the IPv4 TCP table rows of one class with their owning
-// PIDs.
+// PIDs. The table can grow while the caller allocates a larger buffer.
 func tcpOwnerRows(tableClass uint32) ([]mibTCPRowOwnerPID, error) {
+	const maxAttempts = 4
 	var size uint32
-	ret, _, callErr := procGetExtendedTCPTable.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), uintptr(tableClass), 0)
-	if ret != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
-		return nil, fmt.Errorf("measure TCP table %d: %w", tableClass, callErr)
+	var buffer []byte
+	for range maxAttempts {
+		switch status := queryTCPOwnerTable(buffer, &size, tableClass); status {
+		case 0:
+			const headerSize = 4
+			rowSize := int(unsafe.Sizeof(mibTCPRowOwnerPID{}))
+			if size < headerSize || int(size) > len(buffer) {
+				return nil, fmt.Errorf("invalid TCP table %d size", tableClass)
+			}
+			count := binary.LittleEndian.Uint32(buffer)
+			if count > uint32((int(size)-headerSize)/rowSize) {
+				return nil, fmt.Errorf("invalid TCP table %d row count", tableClass)
+			}
+			if count == 0 {
+				return nil, nil
+			}
+			rows := unsafe.Slice((*mibTCPRowOwnerPID)(unsafe.Pointer(&buffer[headerSize])), count)
+			return append([]mibTCPRowOwnerPID(nil), rows...), nil
+		case windows.ERROR_INSUFFICIENT_BUFFER:
+			if size < 4 || int(size) <= len(buffer) {
+				return nil, fmt.Errorf("invalid TCP table %d required size", tableClass)
+			}
+			buffer = make([]byte, size)
+		default:
+			return nil, fmt.Errorf("read TCP table %d: %w", tableClass, status)
+		}
 	}
-	if size < 4 {
-		return nil, fmt.Errorf("TCP table %d is too small", tableClass)
-	}
-	buffer := make([]byte, size)
-	ret, _, callErr = procGetExtendedTCPTable.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)), 0, uintptr(windows.AF_INET), uintptr(tableClass), 0)
-	if ret != 0 {
-		return nil, fmt.Errorf("read TCP table %d: %w", tableClass, callErr)
-	}
-	count := *(*uint32)(unsafe.Pointer(&buffer[0]))
-	if count == 0 {
-		return nil, nil
-	}
-	// The table starts with a DWORD count, then the rows; the Go heap keeps
-	// the buffer word-aligned, so buffer[4:] satisfies the rows' alignment.
-	rows := unsafe.Slice((*mibTCPRowOwnerPID)(unsafe.Pointer(&buffer[4])), count)
-	result := make([]mibTCPRowOwnerPID, count)
-	copy(result, rows)
-	return result, nil
+	return nil, fmt.Errorf("read TCP table %d after %d attempts: %w", tableClass, maxAttempts, windows.ERROR_INSUFFICIENT_BUFFER)
 }
 
 // tcpListenerRows returns the IPv4 listening sockets with their owning PIDs.

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -228,35 +229,55 @@ func BackupTrackingDatabase() (string, error) {
 	return path, nil
 }
 
+// snapshotDatabase is called under the backup lock. Only a synchronized and
+// validated snapshot is published under a name eligible for backup retention.
 func snapshotDatabase(dest string) (string, error) {
-	if _, err := db.Exec(`VACUUM INTO ?`, dest); err != nil {
+	const stagePattern = ".focusd-snapshot-*.tmp"
+	dir := filepath.Dir(dest)
+	abandoned, err := listBackupsNewestFirst(filepath.Join(dir, stagePattern), "")
+	if err != nil {
+		return "", err
+	}
+	for _, path := range abandoned {
+		if err := removeBackup(path); err != nil {
+			log.Printf("WARN: could not remove abandoned database snapshot: %v", err)
+		}
+	}
+
+	stageFile, err := os.CreateTemp(dir, stagePattern)
+	if err != nil {
+		return "", err
+	}
+	stage := stageFile.Name()
+	defer removeBackup(stage)
+	if err := stageFile.Close(); err != nil {
+		return "", err
+	}
+	if _, err := db.Exec(`VACUUM INTO ?`, stage); err != nil {
 		return "", fmt.Errorf("database snapshot: %w", err)
 	}
-	f, err := os.OpenFile(dest, os.O_RDWR, 0600)
-	if err == nil {
-		err = f.Sync()
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-	}
+	f, err := os.OpenFile(stage, os.O_RDWR, 0600)
 	if err != nil {
-		os.Remove(dest)
 		return "", err
 	}
-	backup, err := sql.Open("sqlite", readOnlyURI(dest))
-	if err == nil {
-		var check string
-		err = backup.QueryRow(`PRAGMA integrity_check`).Scan(&check)
-		if err == nil && check != "ok" {
-			err = fmt.Errorf("backup integrity check: %s", check)
-		}
-		if closeErr := backup.Close(); err == nil {
-			err = closeErr
-		}
-	}
-	if err != nil {
-		os.Remove(dest)
+	syncErr := f.Sync()
+	if err := errors.Join(syncErr, f.Close()); err != nil {
 		return "", err
+	}
+	backup, err := sql.Open("sqlite", readOnlyURI(stage))
+	if err != nil {
+		return "", err
+	}
+	var check string
+	err = backup.QueryRow(`PRAGMA integrity_check`).Scan(&check)
+	if err := errors.Join(err, backup.Close()); err != nil {
+		return "", err
+	}
+	if check != "ok" {
+		return "", fmt.Errorf("backup integrity check: %s", check)
+	}
+	if err := os.Rename(stage, dest); err != nil {
+		return "", fmt.Errorf("publish database snapshot: %w", err)
 	}
 	return dest, nil
 }

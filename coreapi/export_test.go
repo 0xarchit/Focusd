@@ -170,9 +170,14 @@ func TestResolveDownloadsDirPrefersKnownFolder(t *testing.T) {
 func TestResolveDownloadsDirFallsBackToProfile(t *testing.T) {
 	profile := `C:\Users\test`
 	want := filepath.Join(profile, "Downloads")
-	got, err := resolveDownloadsDir(func() (string, error) { return "", errors.New("no known folder") }, profile)
-	if err != nil || got != want {
-		t.Fatalf("resolveDownloadsDir = %q, %v; want %q", got, err, want)
+	for _, resolver := range []func() (string, error){
+		func() (string, error) { return "", errors.New("no known folder") },
+		func() (string, error) { return `\\server\share\Downloads`, nil },
+	} {
+		got, err := resolveDownloadsDir(resolver, profile)
+		if err != nil || got != want {
+			t.Fatalf("resolveDownloadsDir = %q, %v; want %q", got, err, want)
+		}
 	}
 	if _, err := resolveDownloadsDir(func() (string, error) { return "", errors.New("no known folder") }, ""); err == nil {
 		t.Fatal("an empty USERPROFILE was accepted when the known folder failed")

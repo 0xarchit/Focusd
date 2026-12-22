@@ -36,16 +36,18 @@ func Call(request Request) (Response, error) {
 	if err != nil {
 		return response, err
 	}
+	if request.Generation != "" && request.Generation != endpoint.Generation {
+		return response, fmt.Errorf("daemon generation changed")
+	}
 	if err := verifyEndpointProcess(endpoint); err != nil {
-		discardStaleEndpoint(endpoint)
-		return response, fmt.Errorf("%w: %w", ErrDaemonStopped, err)
+		if errors.Is(err, ErrDaemonStopped) {
+			discardStaleEndpoint(endpoint)
+		}
+		return response, err
 	}
 	token, err := loadIPCToken()
 	if err != nil {
 		return response, err
-	}
-	if request.Generation != "" && request.Generation != endpoint.Generation {
-		return response, fmt.Errorf("daemon generation changed")
 	}
 	if request.Version != 0 && request.Version != ProtocolVersion {
 		return response, fmt.Errorf("unsupported IPC protocol version %d", request.Version)
@@ -63,8 +65,12 @@ func Call(request Request) (Response, error) {
 	}
 	conn, err := net.DialTimeout("tcp", endpoint.Address, timeout)
 	if err != nil {
-		discardStaleEndpoint(endpoint)
-		return response, fmt.Errorf("%w: %w", ErrDaemonStopped, err)
+		// A failed dial alone says nothing about process liveness.
+		if stateErr := verifyEndpointProcess(endpoint); errors.Is(stateErr, ErrDaemonStopped) {
+			discardStaleEndpoint(endpoint)
+			return response, stateErr
+		}
+		return response, err
 	}
 	defer conn.Close()
 
