@@ -1,10 +1,12 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -229,5 +231,98 @@ func TestTrackingBackupIsConsistentAndPreservesSource(t *testing.T) {
 	}
 	if backupCount != 1 || sourceCount != 1 {
 		t.Errorf("backup/source rows = %d/%d; want 1/1", backupCount, sourceCount)
+	}
+}
+
+// TestWriteCheckpointReportsRejectedSlice pins the typed validation error the
+// tracker uses to quarantine a permanently invalid interval: it must carry the
+// slice and the full details for the log.
+func TestWriteCheckpointReportsRejectedSlice(t *testing.T) {
+	setupStorageEnv(t)
+
+	start := time.Now().Add(-time.Hour).Truncate(time.Second)
+	session := checkpointSession("mismatched-slice", start)
+	session.DurationSecs = 30
+
+	err := WriteCheckpoint([]*Session{session}, nil)
+	var invalid *InvalidSessionError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("error = %v; want an InvalidSessionError", err)
+	}
+	if invalid.Slice.SessionID != session.SessionID || invalid.Slice.AppName != "Editor" || invalid.Slice.DurationSecs != 30 {
+		t.Errorf("reported slice = %+v; want the rejected one", invalid.Slice)
+	}
+	for _, want := range []string{"completed duration does not match its boundaries", "Editor", "start=", "end=", "duration=30s", session.Date} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error text %q does not contain %q", err, want)
+		}
+	}
+
+	// A generation change stays transient: it is not a malformed slice.
+	if err := SetConfig(dataGenerationKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteCheckpoint([]*Session{checkpointSession("stale", start)}, nil); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("stale generation error = %v; want the retryable sentinel", err)
+	}
+}
+
+// TestWriteCheckpointRetriesBusySnapshot pins L14: a checkpoint transaction
+// that read before another connection committed gets SQLITE_BUSY_SNAPSHOT,
+// which busy_timeout does not retry.
+func TestWriteCheckpointRetriesBusySnapshot(t *testing.T) {
+	dir := setupStorageEnv(t)
+	path := filepath.Join(dir, "focusd", "focusd.db")
+
+	second, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	second.SetMaxOpenConns(1)
+	ctx := context.Background()
+	conn, err := second.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `INSERT INTO config (key, value, updated_at) VALUES ('busy_probe', '1', 0) ON CONFLICT(key) DO UPDATE SET value = '2'`); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now().Add(-time.Hour).Truncate(time.Second)
+	result := make(chan error, 1)
+	go func() { result <- WriteCheckpoint([]*Session{checkpointSession("busy-snapshot", start)}, nil) }()
+
+	// Let the checkpoint read its snapshot and block on its first write, then
+	// make that snapshot stale by committing from the second connection.
+	time.Sleep(100 * time.Millisecond)
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		t.Fatal(err)
+	}
+	committed = true
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("WriteCheckpoint after a busy snapshot: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("WriteCheckpoint hung")
+	}
+
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&count); err != nil || count != 1 {
+		t.Errorf("stored rows = %d, err = %v; want the retried slice exactly once", count, err)
 	}
 }

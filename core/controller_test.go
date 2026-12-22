@@ -296,3 +296,58 @@ func TestAuthenticatedStopWritesSocketAcknowledgement(t *testing.T) {
 	}
 	<-done
 }
+
+// TestFlushDoesNotAcknowledgeFailedPersistence pins L38: the flush receipt must
+// report the write error instead of claiming success.
+func TestFlushDoesNotAcknowledgeFailedPersistence(t *testing.T) {
+	c := testController(t)
+	c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error {
+		return errors.New("disk full")
+	}
+
+	response := c.handle(controllerCommand("flush"))
+
+	if response.OK || response.State != "failed" || !strings.Contains(response.Error, "save tracked activity: disk full") {
+		t.Fatalf("flush acknowledged a failed write: %+v", response)
+	}
+}
+
+// TestStopReportsFailedFlushButStillStops pins that stop is honest about an
+// unsaved tail without leaving the daemon running.
+func TestStopReportsFailedFlushButStillStops(t *testing.T) {
+	c := testController(t)
+	c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error {
+		return errors.New("disk full")
+	}
+
+	response := c.handle(controllerCommand("stop"))
+
+	if response.OK || response.State != "failed" || !strings.Contains(response.Error, "save tracked activity: disk full") {
+		t.Fatalf("stop acknowledged a failed write: %+v", response)
+	}
+	if !c.pendingStop {
+		t.Fatal("a failed flush left the daemon running; the user asked it to stop")
+	}
+}
+
+// TestFlushAndStopReportGuardedClock pins that a skipped flush is reported as
+// guarded rather than as success.
+func TestFlushAndStopReportGuardedClock(t *testing.T) {
+	c := testController(t)
+	c.readClockSample = func() (system.ClockSample, error) { return system.ClockSample{}, fmt.Errorf("sample unavailable") }
+
+	for _, command := range []string{"flush", "stop"} {
+		response := c.handle(controllerCommand(command))
+		if response.OK || response.State != "guarded" || response.Error == "" {
+			t.Fatalf("%s with an unverified clock = %+v; want a guarded failure", command, response)
+		}
+	}
+}
+
+// TestFlushStillSucceedsWhenPersistenceWorks keeps the happy path pinned.
+func TestFlushStillSucceedsWhenPersistenceWorks(t *testing.T) {
+	c := testController(t)
+	if response := c.handle(controllerCommand("flush")); !response.OK || response.Error != "" {
+		t.Fatalf("flush = %+v; want success", response)
+	}
+}

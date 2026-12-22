@@ -496,12 +496,24 @@ func ClearActiveSession() error {
 	return err
 }
 
-func RecoverActiveSession() (*Session, error) {
+// RecoverActiveSession returns the interval left behind by a crashed daemon,
+// bounded by now. A wall-clock step can leave last_seen ahead of the current
+// clock, or the start after it, and billing that would record time that never
+// elapsed. The returned interval's duration always matches its boundaries.
+func RecoverActiveSession(now time.Time) (*Session, error) {
 	s, err := GetActiveSession()
 	if err != nil || s == nil {
 		return nil, err
 	}
-	duration := int(s.LastSeen.Unix() - s.StartTime.Unix())
+	end := s.LastSeen
+	if now.Before(end) {
+		end = now
+	}
+	if !end.After(s.StartTime) {
+		// Includes a start in the future after a backward step: nothing to bill.
+		return nil, nil
+	}
+	duration := int(end.Unix() - s.StartTime.Unix())
 	if duration < 1 {
 		return nil, nil
 	}
@@ -518,7 +530,7 @@ func RecoverActiveSession() (*Session, error) {
 		AppID:        s.AppID,
 		WindowTitle:  s.WindowTitle,
 		StartTime:    s.StartTime,
-		EndTime:      s.LastSeen,
+		EndTime:      end,
 		DurationSecs: duration,
 		Date:         s.Date,
 	}, nil
