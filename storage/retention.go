@@ -64,16 +64,9 @@ func EnforceRetention() {
 		return
 	}
 
-	queries := []string{
-		"DELETE FROM sessions WHERE date < ?",
-		"DELETE FROM apps_daily WHERE date < ?",
-		"DELETE FROM browsing_daily WHERE date < ?",
-	}
-	for _, q := range queries {
-		if _, err := tx.Exec(q, cutoff); err != nil {
-			log.Printf("WARN: EnforceRetention exec: %v", err)
-			return
-		}
+	if err := pruneRetention(tx, cutoff); err != nil {
+		log.Printf("WARN: EnforceRetention exec: %v", err)
+		return
 	}
 
 	if err := tx.Commit(); err != nil {

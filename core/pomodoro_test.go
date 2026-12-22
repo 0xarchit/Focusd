@@ -125,3 +125,24 @@ func TestChangePomodoroDoesNotReplayStopAfterLostReply(t *testing.T) {
 		t.Fatalf("offline fallback changed the replacement timer: %+v", state)
 	}
 }
+
+func TestChangePomodoroDoesNotStopReplacementAfterStaleEndpoint(t *testing.T) {
+	setupTestDB(t)
+	originalEndpoint, originalCall := pomodoroEndpoint, pomodoroCall
+	t.Cleanup(func() { pomodoroEndpoint, pomodoroCall = originalEndpoint, originalCall })
+	pomodoroEndpoint = func() (coreapi.Endpoint, error) { return coreapi.Endpoint{}, nil }
+	pomodoroCall = func(coreapi.Request) (coreapi.Response, error) {
+		if err := coreapi.StartPomodoro(12); err != nil {
+			t.Fatal(err)
+		}
+		return coreapi.Response{}, coreapi.ErrDaemonStopped
+	}
+
+	if err := ChangePomodoro(false, 0); !errors.Is(err, coreapi.ErrDaemonStopped) {
+		t.Fatalf("stop result = %v; want daemon stopped", err)
+	}
+	state := coreapi.LoadPomodoroStateFresh()
+	if !state.Active || state.Duration != 12 {
+		t.Fatalf("a stale endpoint caused the replacement timer to stop: %+v", state)
+	}
+}

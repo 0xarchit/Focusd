@@ -41,8 +41,8 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 		}
 		result.BackupPath = path
 		defer func() {
-			// A known abort never consumes a recovery slot. Once commit
-			// has been attempted, keep the snapshot if its outcome is unclear.
+			// Keep the snapshot when the wipe committed or its outcome
+			// is unclear. A known abort can discard its own copy.
 			if !commitStarted {
 				if err := removeBackup(path); err != nil {
 					log.Printf("WARN: could not remove unused reset backup: %v", err)
@@ -71,6 +71,9 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 			return result, err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM config WHERE key GLOB 'rejected_interval:*'`); err != nil {
+		return result, err
+	}
 	// A nonempty inactive state prevents lazy import of leftover pomodoro.json.
 	if err := setConfigTx(tx, "pomodoro_state", `{"active":false,"duration_minutes":25,"notified":false}`); err != nil {
 		return result, err
@@ -88,11 +91,6 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 	commitStarted = true
 	if err := tx.Commit(); err != nil {
 		return result, err
-	}
-	if result.BackupPath != "" {
-		if err := pruneResetBackups(result.BackupPath); err != nil {
-			log.Printf("WARN: could not prune older reset backups: %v", err)
-		}
 	}
 	if _, err := db.Exec(`VACUUM`); err != nil {
 		result.Warning = "History was deleted; database compaction failed: " + err.Error()

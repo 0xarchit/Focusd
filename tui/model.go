@@ -969,6 +969,9 @@ func (m *Model) renderHeader() string {
 			}, m.daemonStatus.Error)
 			lines = append(lines, truncate(amberStyle.Render("TRACKING UNAVAILABLE: "+reason), m.width))
 		}
+		if m.daemonStatus.Warning != "" {
+			lines = append(lines, truncate(amberStyle.Render(m.daemonStatus.Warning), m.width))
+		}
 	}
 	lines = append(lines, mutedStyle.Render(strings.Repeat("─", max(0, m.width))))
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)

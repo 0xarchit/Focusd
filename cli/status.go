@@ -21,11 +21,13 @@ func runStatus() {
 	response, stateErr := coreapi.Call(coreapi.Request{Command: "status"})
 	isRunning := stateErr == nil && response.OK
 	var daemon struct {
-		Error string `json:"error"`
+		Error   string `json:"error"`
+		Warning string `json:"warning"`
 	}
+	var flushWarning string
 	if isRunning {
 		stateErr = json.Unmarshal(response.Data, &daemon)
-		coreapi.SendIPCCmd("flush")
+		flushWarning = daemonFlushWarning()
 	}
 	// Discovery may now describe a replacement daemon. Only absence
 	// confirms that the failed status request should be shown as stopped.
@@ -63,6 +65,13 @@ func runStatus() {
 		ui.PrintOK("Tracking: ACTIVE")
 	} else {
 		ui.PrintInfo("Tracking: INACTIVE (daemon not running)")
+	}
+
+	if daemon.Warning != "" {
+		ui.PrintWarn(daemon.Warning)
+	}
+	if flushWarning != "" && flushWarning != daemon.Warning && flushWarning != daemon.Error {
+		ui.PrintWarn(flushWarning)
 	}
 
 	fmt.Println()

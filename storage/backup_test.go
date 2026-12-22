@@ -186,32 +186,6 @@ func TestMigrateWithoutNewBackupKeepsExistingCopy(t *testing.T) {
 	}
 }
 
-// TestResetBackupsAreCapped pins that backups/ is bounded: repeated history
-// resets keep at most resetBackupLimit files and never the one just written.
-func TestResetBackupsAreCapped(t *testing.T) {
-	setupStorageEnv(t)
-
-	var paths []string
-	for i := 0; i < resetBackupLimit+3; i++ {
-		result, err := ResetTrackingData(fmt.Sprintf("reset-%d", i), true)
-		if err != nil {
-			t.Fatalf("backup %d failed: %v", i, err)
-		}
-		paths = append(paths, result.BackupPath)
-	}
-
-	matches, err := filepath.Glob(filepath.Join(os.Getenv("APPDATA"), "focusd", "backups", "focusd-*.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(matches) != resetBackupLimit {
-		t.Errorf("reset backups = %d (%v); want %d", len(matches), matches, resetBackupLimit)
-	}
-	if _, err := os.Stat(paths[len(paths)-1]); err != nil {
-		t.Errorf("the newest reset backup was pruned: %v", err)
-	}
-}
-
 // TestRetainedBackupCount pins that the status count sees both kinds of backup
 // that automatic retention never touches.
 func TestRetainedBackupCount(t *testing.T) {
@@ -229,53 +203,41 @@ func TestRetainedBackupCount(t *testing.T) {
 	}
 }
 
-func TestResetBackupsFollowCommittedGenerationAfterClockChange(t *testing.T) {
+func TestRepeatedWipesKeepEveryRecoveryCopy(t *testing.T) {
 	setupStorageEnv(t)
-	first, err := ResetTrackingData("first", true)
-	if err != nil {
-		t.Fatal(err)
+	start := time.Date(2026, time.June, 26, 12, 0, 0, 0, time.Local)
+	var generation uint64
+	for i := range 3 {
+		sample := checkpointSession(fmt.Sprintf("history-%d", i), start)
+		sample.Generation = generation
+		if err := WriteCheckpoint([]*Session{sample}, nil); err != nil {
+			t.Fatal(err)
+		}
+		result, err := ResetTrackingData(fmt.Sprintf("wipe-%d", i), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		generation = result.Generation
 	}
-	sample := checkpointSession("between-resets", time.Now().Add(-time.Minute).Truncate(time.Second))
-	sample.Generation = first.Generation
-	if err := WriteCheckpoint([]*Session{sample}, nil); err != nil {
-		t.Fatal(err)
-	}
-	second, err := ResetTrackingData("second", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	future := time.Now().Add(time.Hour)
-	if err := os.Chtimes(first.BackupPath, future, future); err != nil {
-		t.Fatal(err)
-	}
-	past := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(second.BackupPath, past, past); err != nil {
-		t.Fatal(err)
-	}
-	third, err := ResetTrackingData("third", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(first.BackupPath); !os.IsNotExist(err) {
-		t.Errorf("backup from the first reset survived rotation: %v", err)
-	}
-	if _, err := os.Stat(third.BackupPath); err != nil {
-		t.Errorf("backup from the third reset was lost: %v", err)
-	}
-
-	backup, err := sql.Open("sqlite", readOnlyURI(second.BackupPath))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer backup.Close()
-	var count int
-	err = backup.QueryRow(`SELECT COUNT(*) FROM sessions WHERE session_id = ?`, sample.SessionID).Scan(&count)
-	if err != nil || count != 1 {
-		t.Fatalf("backup from the second reset lost its history: count = %d, err = %v", count, err)
+	for i := range 3 {
+		receipt, found, err := GetResetResult(fmt.Sprintf("wipe-%d", i))
+		if err != nil || !found {
+			t.Fatalf("receipt for wipe %d: found=%v, err=%v", i, found, err)
+		}
+		backup, err := sql.Open("sqlite", readOnlyURI(receipt.BackupPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		err = backup.QueryRow(`SELECT session_id FROM sessions`).Scan(&id)
+		backup.Close()
+		if err != nil || id != fmt.Sprintf("history-%d", i) {
+			t.Fatalf("history in backup for wipe %d = %q, %v", i, id, err)
+		}
 	}
 }
 
-func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T) {
+func TestResetBackupsInBracketedProfileCleanAbandonedStaging(t *testing.T) {
 	profile := filepath.Join(t.TempDir(), "User[1]")
 	t.Setenv("APPDATA", profile)
 	Close()
@@ -283,36 +245,24 @@ func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T
 	if err := Init(); err != nil {
 		t.Fatal(err)
 	}
-	var oldest string
-	for i := 0; i < resetBackupLimit; i++ {
-		result, err := ResetTrackingData(fmt.Sprintf("reset-%d", i), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i == 0 {
-			oldest = result.BackupPath
-			past := time.Now().Add(-time.Hour)
-			if err := os.Chtimes(oldest, past, past); err != nil {
-				t.Fatal(err)
-			}
-		}
+	first, err := ResetTrackingData("first-reset", true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	stage := filepath.Join(filepath.Dir(oldest), ".focusd-snapshot-123.tmp")
+	stage := filepath.Join(filepath.Dir(first.BackupPath), ".focusd-snapshot-123.tmp")
 	writeBackupFixture(t, stage, time.Now())
-	if count, err := RetainedBackupCount(); err != nil || count != resetBackupLimit {
-		t.Fatalf("backup count before prune = %d, %v", count, err)
+	if count, err := RetainedBackupCount(); err != nil || count != 1 {
+		t.Fatalf("backup count before reset = %d, %v", count, err)
 	}
 	latest, err := ResetTrackingData("final-reset", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if count, err := RetainedBackupCount(); err != nil || count != resetBackupLimit {
-		t.Fatalf("backup count after prune = %d, %v", count, err)
+	if count, err := RetainedBackupCount(); err != nil || count != 2 {
+		t.Fatalf("backup count after reset = %d, %v", count, err)
 	}
-	for _, removed := range []string{oldest, stage} {
-		if _, err := os.Stat(removed); !os.IsNotExist(err) {
-			t.Errorf("expected %s to be removed: %v", removed, err)
-		}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Errorf("abandoned staging file was left behind: %v", err)
 	}
 	backup, err := sql.Open("sqlite", readOnlyURI(latest.BackupPath))
 	if err != nil {
@@ -328,7 +278,7 @@ func TestResetBackupsPruneInBracketedProfileAndIgnoreStagedSnapshot(t *testing.T
 func TestFailedResetsKeepEarlierCommittedBackups(t *testing.T) {
 	setupStorageEnv(t)
 	var backups []string
-	for i := range resetBackupLimit {
+	for i := range 2 {
 		result, err := ResetTrackingData(fmt.Sprintf("committed-%d", i), true)
 		if err != nil {
 			t.Fatal(err)
@@ -336,7 +286,7 @@ func TestFailedResetsKeepEarlierCommittedBackups(t *testing.T) {
 		backups = append(backups, result.BackupPath)
 	}
 	sample := checkpointSession("retained-data", time.Now().Add(-time.Minute).Truncate(time.Second))
-	sample.Generation = resetBackupLimit
+	sample.Generation = uint64(len(backups))
 	if err := WriteCheckpoint([]*Session{sample}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -354,29 +304,8 @@ func TestFailedResetsKeepEarlierCommittedBackups(t *testing.T) {
 			t.Errorf("earlier recovery file %s was lost: %v", path, err)
 		}
 	}
-	if count, err := RetainedBackupCount(); err != nil || count != resetBackupLimit {
+	if count, err := RetainedBackupCount(); err != nil || count != len(backups) {
 		t.Fatalf("backup count after failed resets = %d, %v", count, err)
 	}
 
-	// A verified snapshot can also be left behind by an interruption before
-	// the wipe commits. It must not displace the earlier committed recovery copy.
-	if _, err := db.Exec(`DROP TRIGGER fail_wipe`); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(backups[0], old, old); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := BackupTrackingDatabase(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ResetTrackingData("next-committed", true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(backups[1]); err != nil {
-		t.Fatalf("uncommitted snapshot displaced a committed backup: %v", err)
-	}
-	if _, err := os.Stat(backups[0]); !os.IsNotExist(err) {
-		t.Fatalf("oldest committed copy should be rotated: %v", err)
-	}
 }

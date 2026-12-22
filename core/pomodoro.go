@@ -69,6 +69,11 @@ func ChangePomodoro(start bool, minutes int) error {
 		if !errors.Is(err, coreapi.ErrDaemonStopped) {
 			return fmt.Errorf("timer change outcome is unknown: %w", err)
 		}
+		if !start {
+			// Offline stop targets the current timer. The timer may have
+			// changed while the daemon endpoint was being checked.
+			return err
+		}
 	}
 	profileLock, err := system.AcquireProfileLock()
 	if err != nil {

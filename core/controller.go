@@ -44,6 +44,7 @@ type daemonStatus struct {
 	ManualPaused  bool               `json:"manual_paused"`
 	Shutdown      bool               `json:"shutdown"`
 	Error         string             `json:"error,omitempty"`
+	Warning       string             `json:"warning,omitempty"`
 	ExePath       string             `json:"exe_path,omitempty"`
 	PID           int                `json:"pid,omitempty"`
 }
@@ -260,14 +261,12 @@ func (c *daemonController) refreshStatus() {
 		c.status.ManualPaused = storage.IsPaused()
 	}
 	c.status.Error = c.fault
-	if c.status.Error == "" {
-		c.tracker.mu.Lock()
-		writeErr := c.tracker.sessionWriteErr
-		c.tracker.mu.Unlock()
-		if writeErr != nil {
-			c.status.Error = fmt.Sprintf("save tracked activity: %v", writeErr)
-		}
+	c.tracker.mu.Lock()
+	defer c.tracker.mu.Unlock()
+	if c.status.Error == "" && c.tracker.sessionWriteErr != nil {
+		c.status.Error = fmt.Sprintf("save tracked activity: %v", c.tracker.sessionWriteErr)
 	}
+	c.status.Warning = c.tracker.rejectedIntervalWarning()
 }
 func (c *daemonController) data(clientID string) json.RawMessage {
 	c.refreshStatus()
@@ -516,7 +515,14 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 			response.Error = fmt.Sprintf("save tracked activity: %v", err)
 			break
 		}
-		response.OK = true
+		c.tracker.mu.Lock()
+		response.Error = c.tracker.rejectedIntervalWarning()
+		c.tracker.mu.Unlock()
+		if response.Error == "" {
+			response.OK = true
+		} else {
+			response.State = "failed"
+		}
 	case "stop":
 		if !c.guarded {
 			c.observe(false)
@@ -530,6 +536,11 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 			if err := c.tracker.flushPendingSessions(); err != nil && response.Error == "" {
 				response.Error = fmt.Sprintf("save tracked activity: %v", err)
 			}
+		}
+		if !c.guarded && response.Error == "" {
+			c.tracker.mu.Lock()
+			response.Error = c.tracker.rejectedIntervalWarning()
+			c.tracker.mu.Unlock()
 		}
 		switch {
 		case c.guarded:
@@ -663,6 +674,7 @@ func (c *daemonController) finishReset(completion resetCompletion) {
 	c.tracker.lastPollAt = time.Time{}
 	c.tracker.calendarErr = nil
 	c.tracker.sessionWriteErr = nil
+	c.tracker.rejectedIntervals = 0
 	c.tracker.mu.Unlock()
 	_ = coreapi.StopPomodoro()
 	c.reminders.reset()

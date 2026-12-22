@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"focusd/coreapi"
 	"focusd/storage"
@@ -15,7 +16,9 @@ func runStats() {
 	}
 	defer storage.Close()
 
-	coreapi.SendIPCCmd("flush")
+	if warning := daemonFlushWarning(); warning != "" {
+		ui.PrintWarn(warning)
+	}
 
 	today := storage.Today()
 	summary, err := coreapi.GetDailySummary(today)
@@ -29,6 +32,15 @@ func runStats() {
 	}
 
 	displayStats(summary)
+}
+
+func daemonFlushWarning() string {
+	_, err := coreapi.Call(coreapi.Request{Command: "flush"})
+	var reply *coreapi.RPCError
+	if errors.As(err, &reply) {
+		return reply.Error()
+	}
+	return ""
 }
 
 func displayStats(summary *coreapi.DailySummary) {

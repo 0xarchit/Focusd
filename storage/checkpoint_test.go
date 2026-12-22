@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -327,5 +328,55 @@ func TestWriteCheckpointRetriesBusyWriter(t *testing.T) {
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&count); err != nil || count != 1 {
 		t.Errorf("stored rows = %d, err = %v; want the retried slice exactly once", count, err)
+	}
+}
+
+func TestRejectedIntervalsFollowRetentionAndBackedUpWipe(t *testing.T) {
+	setupStorageEnv(t)
+	old := checkpointSession("old-rejected", time.Date(2026, time.June, 25, 12, 0, 0, 0, time.Local))
+	recent := checkpointSession("recent-rejected", old.StartTime.AddDate(0, 0, 1))
+	for _, interval := range []*Session{old, recent} {
+		if err := SaveRejectedInterval(&InvalidSessionError{Slice: *interval, Reason: "invalid interval"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	preview, err := retentionRows(tx, recent.Date, recent.Date)
+	if err != nil || preview.Rows != 1 || preview.Oldest != old.Date || preview.Newest != old.Date {
+		t.Fatalf("unexpected retention preview for rejected intervals: %+v, %v", preview, err)
+	}
+	if err := pruneRetention(tx, recent.Date); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := ResetTrackingData("wipe-rejected", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	err = db.QueryRow(`SELECT count(*) FROM config WHERE key GLOB 'rejected_interval:*'`).Scan(&count)
+	if err != nil || count != 0 {
+		t.Fatalf("rejected intervals survived wipe in live DB: %d, %v", count, err)
+	}
+	backup, err := sql.Open("sqlite", readOnlyURI(result.BackupPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var raw string
+	err = backup.QueryRow(`SELECT value FROM config WHERE key GLOB 'rejected_interval:*'`).Scan(&raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archived InvalidSessionError
+	if err := json.Unmarshal([]byte(raw), &archived); err != nil || archived.Slice.SessionID != recent.SessionID {
+		t.Fatalf("archived interval in recovery copy = %+v, %v", archived, err)
 	}
 }

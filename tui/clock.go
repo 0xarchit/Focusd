@@ -20,6 +20,7 @@ type daemonStatus struct {
 	ManualPaused  bool   `json:"manual_paused"`
 	Shutdown      bool   `json:"shutdown"`
 	Error         string `json:"error"`
+	Warning       string `json:"warning"`
 }
 type daemonStatusMsg struct {
 	response coreapi.Response

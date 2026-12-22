@@ -133,8 +133,10 @@ func retentionRows(reader activeSessionReader, date, cutoff string) (RetentionPr
 	err := reader.QueryRow(`SELECT COUNT(*), COALESCE(MIN(date),''), COALESCE(MAX(date),'') FROM (
 		SELECT date FROM sessions WHERE date < ? UNION ALL
 		SELECT date FROM apps_daily WHERE date < ? UNION ALL
-		SELECT date FROM browsing_daily WHERE date < ?
-	)`, cutoff, cutoff, cutoff).Scan(&preview.Rows, &preview.Oldest, &preview.Newest)
+		SELECT date FROM browsing_daily WHERE date < ? UNION ALL
+		SELECT substr(key, length('rejected_interval:') + 1, 10) AS date FROM config
+		WHERE key GLOB 'rejected_interval:*' AND key < 'rejected_interval:' || ?
+	)`, cutoff, cutoff, cutoff, cutoff).Scan(&preview.Rows, &preview.Oldest, &preview.Newest)
 	return preview, err
 }
 
@@ -144,7 +146,9 @@ func pruneRetention(tx *sql.Tx, cutoff string) error {
 			return err
 		}
 	}
-	return nil
+	_, err := tx.Exec(`DELETE FROM config
+		WHERE key GLOB 'rejected_interval:*' AND key < 'rejected_interval:' || ?`, cutoff)
+	return err
 }
 
 // LatestHistoryDate includes retained completed rows and the bounded checkpoint.

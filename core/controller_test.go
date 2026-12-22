@@ -197,6 +197,31 @@ func TestControllerReportsSessionWriteFailureUntilRecovery(test *testing.T) {
 	}
 }
 
+func TestControllerReportsRejectedIntervalsOnFlushAndStop(t *testing.T) {
+	c := testController(t)
+	now := time.Now().Truncate(time.Second)
+	c.tracker.pendingSessions = []*storage.Session{
+		{SessionID: "rejected", AppName: "App", ExeName: "app.exe", StartTime: now.Add(-time.Minute), EndTime: now, DurationSecs: 1, Date: dateStr(now)},
+	}
+	for _, command := range []string{"flush", "status", "stop"} {
+		response := c.handle(controllerCommand(command))
+		if command == "status" {
+			var status daemonStatus
+			if err := json.Unmarshal(response.Data, &status); err != nil ||
+				!response.OK || !strings.Contains(status.Warning, "excluded from totals: 1") {
+				t.Fatalf("checkpoint warning missing from status: %+v, %v", status, err)
+			}
+			continue
+		}
+		if response.OK || response.State != "failed" || !strings.Contains(response.Error, "excluded from totals: 1") {
+			t.Fatalf("%s hid the rejected interval: %+v", command, response)
+		}
+	}
+	if !c.pendingStop {
+		t.Fatal("checkpoint warning prevented daemon shutdown")
+	}
+}
+
 func TestControllerTimerWritesRespectGuardAndBusyOperation(t *testing.T) {
 	c := testController(t)
 	c.readClockSample = func() (system.ClockSample, error) { return system.ClockSample{}, fmt.Errorf("invalid clock") }

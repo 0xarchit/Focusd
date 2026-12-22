@@ -1,83 +1,9 @@
 package storage
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
-	"sort"
 )
-
-// Backup lifecycle:
-//   - A migration writes a verified pre-migration copy next to the database
-//     (focusd.db.<id>.pre-v3). Keep every published copy, since backups with
-//     the same schema may contain different tracking history.
-//   - A history reset writes backups/focusd-<id>.db. Only snapshots referenced
-//     by committed reset receipts count toward the resetBackupLimit. An
-//     interrupted attempt cannot evict an earlier recovery point.
-const resetBackupLimit = 2
-
-// pruneResetBackups rotates the recovery points of committed history wipes.
-func pruneResetBackups(keep string) error {
-	dir, err := getDataDir()
-	if err != nil {
-		return err
-	}
-	dbPath, err := GetDBPath()
-	if err != nil {
-		return err
-	}
-	lock, err := lockBackupPrune(dbPath)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-
-	keep = filepath.Clean(keep)
-	paths, err := listBackupFiles(filepath.Join(dir, "backups", "focusd-*.db"))
-	if err != nil || !slices.Contains(paths, keep) {
-		return err
-	}
-	rows, err := db.Query(`SELECT value FROM config WHERE key GLOB 'reset_result:*'`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	committed := make(map[string]uint64, len(paths))
-	for rows.Next() {
-		var receipt string
-		if err := rows.Scan(&receipt); err != nil {
-			return err
-		}
-		var result ResetResult
-		if err := json.Unmarshal([]byte(receipt), &result); err != nil {
-			return err
-		}
-		if result.Generation != 0 && result.BackupPath != "" {
-			committed[filepath.Clean(result.BackupPath)] = result.Generation
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if committed[keep] == 0 {
-		return nil
-	}
-
-	// Committed generations reflect wipe order even after a clock correction.
-	// Exclude interrupted attempts that never published a reset receipt.
-	paths = slices.DeleteFunc(paths, func(path string) bool { return committed[path] == 0 })
-	sort.SliceStable(paths, func(i, j int) bool { return committed[paths[i]] > committed[paths[j]] })
-	if len(paths) <= resetBackupLimit {
-		return nil
-	}
-	for _, path := range paths[resetBackupLimit:] {
-		if err := removeBackup(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 // listBackupFiles applies the pattern to filenames inside a literal directory.
 func listBackupFiles(pattern string) ([]string, error) {

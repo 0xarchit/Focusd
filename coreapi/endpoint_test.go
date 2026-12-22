@@ -626,36 +626,18 @@ func TestListenerProcessOwnerReadsTheRealTCPTable(t *testing.T) {
 
 // TestConnectionProcessOwnerReadsTheRealTCPTable pins the established-
 // connection lookup on a real loopback connection: the server-side row is
-// found by matching both endpoints, and its address/port fields are decoded
-// with the right byte order.
+// visible before the daemon calls Accept. Both endpoints must match.
 func TestConnectionProcessOwnerReadsTheRealTCPTable(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	accepted := make(chan net.Conn, 1)
-	acceptErr := make(chan error, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			acceptErr <- err
-			return
-		}
-		accepted <- conn
-	}()
 	client, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	var server net.Conn
-	select {
-	case server = <-accepted:
-	case err := <-acceptErr:
-		t.Fatalf("accept: %v", err)
-	}
-	defer server.Close()
 	local, ok := client.LocalAddr().(*net.TCPAddr)
 	if !ok {
 		t.Fatal("expected a TCP local address")

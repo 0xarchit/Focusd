@@ -41,23 +41,24 @@ const persistInterval = 30 * time.Second
 type Tracker struct {
 	writeCheckpoint func([]*storage.Session, *storage.ActiveSessionRecord) error
 	// now is the wall-clock seam; nil means time.Now.
-	now             func() time.Time
-	ipcHandlers     sync.WaitGroup
-	ipcDone         chan struct{}
-	calendarFactory func() (*sessionCalendar, error)
-	calendarErr     error
-	sessionWriteErr error
-	controller      *daemonController
-	checkpointMu    sync.Mutex
-	mu              sync.Mutex
-	currentSession  *activeSession
-	pollInterval    time.Duration
-	pendingSessions []*storage.Session
-	ctx             context.Context
-	cancel          context.CancelFunc
-	ipcToken        string
-	lastPollAt      time.Time
-	lastPersistAt   time.Time
+	now               func() time.Time
+	ipcHandlers       sync.WaitGroup
+	ipcDone           chan struct{}
+	calendarFactory   func() (*sessionCalendar, error)
+	calendarErr       error
+	sessionWriteErr   error
+	rejectedIntervals int
+	controller        *daemonController
+	checkpointMu      sync.Mutex
+	mu                sync.Mutex
+	currentSession    *activeSession
+	pollInterval      time.Duration
+	pendingSessions   []*storage.Session
+	ctx               context.Context
+	cancel            context.CancelFunc
+	ipcToken          string
+	lastPollAt        time.Time
+	lastPersistAt     time.Time
 
 	persistedAppName     string
 	persistedExeName     string
@@ -264,8 +265,8 @@ func indexOfInterval(sessions []*storage.Session, target *storage.Session) int {
 // IPC handlers queued on the mutex.
 //
 // A validation error is permanent for the interval that caused it, so that
-// interval is quarantined and the rest of the checkpoint retried. Transient
-// errors keep every interval pending for the next attempt.
+// interval is saved separately for recovery and the rest of the checkpoint
+// retried. Intervals stay pending until one of the writes succeeds.
 func (t *Tracker) writeActiveSession(force bool) error {
 	t.checkpointMu.Lock()
 	defer t.checkpointMu.Unlock()
@@ -333,7 +334,7 @@ func (t *Tracker) writeActiveSession(force bool) error {
 		write = storage.WriteCheckpoint
 	}
 	quarantined := make(map[*storage.Session]bool)
-	var err error
+	var err, archiveErr error
 	for {
 		err = write(sessions, record)
 		if err == nil {
@@ -349,15 +350,23 @@ func (t *Tracker) writeActiveSession(force bool) error {
 			// pending rather than dropping data we do not understand.
 			break
 		}
-		log.Printf("ERROR: quarantined tracked interval: %v", err)
-		quarantined[remaining[index]] = true
+		if saveErr := storage.SaveRejectedInterval(invalid); saveErr != nil {
+			// Leave this interval pending and give the healthy rows a chance
+			// to commit even if the recovery write was unavailable.
+			archiveErr = fmt.Errorf("preserve rejected tracking interval: %w", saveErr)
+		} else {
+			log.Printf("WARN: stored rejected tracking interval for recovery: %v", err)
+			quarantined[remaining[index]] = true
+		}
 		sessions = append(sessions[:index], sessions[index+1:]...)
 		remaining = append(remaining[:index], remaining[index+1:]...)
 	}
 
 	if err != nil {
+		err = errors.Join(err, archiveErr)
 		t.mu.Lock()
 		t.sessionWriteErr = err
+		t.rejectedIntervals += len(quarantined)
 		t.pendingSessions = dropSessions(t.pendingSessions, quarantined)
 		t.mu.Unlock()
 		log.Printf("ERROR: failed to save active session: %v", err)
@@ -366,7 +375,8 @@ func (t *Tracker) writeActiveSession(force bool) error {
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.sessionWriteErr = nil
+	t.sessionWriteErr = archiveErr
+	t.rejectedIntervals += len(quarantined)
 	finished := make(map[*storage.Session]bool, len(remaining)+len(quarantined))
 	for _, session := range remaining {
 		finished[session] = true
@@ -393,7 +403,15 @@ func (t *Tracker) writeActiveSession(force bool) error {
 	}
 	t.lastPersistAt = now
 	t.persistWrites++
-	return nil
+	return archiveErr
+}
+
+// rejectedIntervalWarning must be read under t.mu.
+func (t *Tracker) rejectedIntervalWarning() string {
+	if t.rejectedIntervals == 0 {
+		return ""
+	}
+	return fmt.Sprintf("tracking intervals saved for recovery and excluded from totals: %d", t.rejectedIntervals)
 }
 
 // dropSessions removes the marked pointers from a pending queue in place.
