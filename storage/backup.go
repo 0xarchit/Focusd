@@ -9,11 +9,13 @@ import (
 
 // Backup lifecycle:
 //   - A migration writes a verified pre-migration copy next to the database
-//     (focusd.db.<id>.pre-v3). Once the migration commits, only the copy from
-//     that run is kept: it is the recovery point for the current schema and
-//     older attempts are superseded. A failed migration deletes nothing - its
-//     copy may be the only recovery point - so pruning only runs on the
-//     success path, and never without a newer verified copy.
+//     (focusd.db.<id>.pre-v3). Only a run that actually changed the schema may
+//     keep its copy as the single recovery point and delete older attempts;
+//     before deleting anything that copy must still be shown to predate the
+//     migration. A run that found the work already done deletes nothing - it
+//     releases its own snapshot only when that snapshot is provably current -
+//     and a failed migration deletes nothing either, because its copy may be
+//     the only recovery point.
 //   - A history reset writes backups/focusd-<id>.db. That directory is capped
 //     at resetBackupLimit files: one earlier rollback point survives a second
 //     reset, while deleted history (window titles included) cannot pile up in
@@ -23,6 +25,58 @@ const resetBackupLimit = 2
 // migrationBackupLimit keeps exactly the backup written by the migration that
 // just committed.
 const migrationBackupLimit = 1
+
+// promoteMigrationBackup makes keep the single pre-migration recovery point
+// after this process changed the schema. Nothing is deleted unless keep is
+// itself shown to be a pre-change copy: a snapshot taken after another process
+// finished the migration already has the new schema, and pruning the older
+// copies while pinning it would destroy the only recovery point. When the
+// shape cannot be read, the backups are kept as well - a recovery copy is
+// worth more than a tidy directory.
+func promoteMigrationBackup(keep string) error {
+	if keep == "" {
+		return nil
+	}
+	preChange, err := backupNeedsMigration(keep)
+	if err != nil {
+		return err
+	}
+	if !preChange {
+		return nil
+	}
+	return pruneMigrationBackups(keep)
+}
+
+// releaseNoOpSnapshot removes the snapshot this process took even though it
+// found nothing to migrate once it held the lock - another process had already
+// done the work. The file is deleted only when it is provably current: it then
+// holds no history the live database does not, so it is not a recovery point.
+// A snapshot that still looks pre-migration is always kept, because a process
+// that made no change has no authority to prune one.
+func releaseNoOpSnapshot(path string) error {
+	if path == "" {
+		return nil
+	}
+	dbPath, err := GetDBPath()
+	if err != nil {
+		return err
+	}
+	// Hold the prune lock while the snapshot is read and removed. A
+	// concurrent prune would otherwise try to delete it while it is open -
+	// Windows refuses that - and the shape decision must not race a file
+	// that can disappear underneath it.
+	lock, err := lockBackupPrune(dbPath)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
+	preChange, err := backupNeedsMigration(path)
+	if err != nil || preChange {
+		return nil
+	}
+	return removeBackup(path)
+}
 
 // pruneMigrationBackups deletes every pre-migration backup except keep. keep
 // must be the verified backup written by the migration that just committed; an

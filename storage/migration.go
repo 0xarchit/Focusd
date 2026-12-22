@@ -243,12 +243,7 @@ func snapshotDatabase(dest string) (string, error) {
 		os.Remove(dest)
 		return "", err
 	}
-	backupPath := filepath.ToSlash(dest)
-	if len(backupPath) >= 2 && backupPath[1] == ':' {
-		backupPath = "/" + backupPath
-	}
-	uri := &url.URL{Scheme: "file", Path: backupPath, RawQuery: "mode=ro"}
-	backup, err := sql.Open("sqlite", uri.String())
+	backup, err := sql.Open("sqlite", readOnlyURI(dest))
 	if err == nil {
 		var check string
 		err = backup.QueryRow(`PRAGMA integrity_check`).Scan(&check)
@@ -264,6 +259,36 @@ func snapshotDatabase(dest string) (string, error) {
 		return "", err
 	}
 	return dest, nil
+}
+
+// readOnlyURI renders path as a file: URI that opens the database read-only.
+// A Windows path needs forward slashes and a leading slash before the drive
+// letter to be parsed as an absolute path.
+func readOnlyURI(path string) string {
+	slashPath := filepath.ToSlash(path)
+	if len(slashPath) >= 2 && slashPath[1] == ':' {
+		slashPath = "/" + slashPath
+	}
+	return (&url.URL{Scheme: "file", Path: slashPath, RawQuery: "mode=ro"}).String()
+}
+
+// backupNeedsMigration reports whether the database at path still needs any
+// schema migration. It gates every cleanup decision: only a copy that predates
+// the change is a recovery point, so a copy that already has the current
+// schema may never displace an older one, and releasing a copy is only safe
+// when this check proves it holds nothing the live database does not.
+func backupNeedsMigration(path string) (bool, error) {
+	backup, err := sql.Open("sqlite", readOnlyURI(path))
+	if err != nil {
+		return false, err
+	}
+	defer backup.Close()
+
+	needs, err := inspectMigration(context.Background(), backup)
+	if err != nil {
+		return false, err
+	}
+	return needs.any(), nil
 }
 
 // copyFile copies srcPath to destPath, creating the destination exclusively so
@@ -372,44 +397,57 @@ func Migrate() error {
 		return fmt.Errorf("inspect schema shape: %w", err)
 	}
 
-	migrated := false
+	changed := false
 	if needs.v3Rebuild {
 		if err := runV3Migration(ctx, conn); err != nil {
 			return fmt.Errorf("migration to v3 failed, backup kept at %s: %w", backupPath, err)
 		}
 		version = 3
-		migrated = true
+		changed = true
 	}
 
-	if err := migrateCheckpointSchema(ctx, conn, version); err != nil {
+	checkpointChanged, err := migrateCheckpointSchema(ctx, conn, version)
+	if err != nil {
 		return err
 	}
+	changed = changed || checkpointChanged
 
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return err
 	}
 	committed = true
 
-	if migrated {
+	if changed {
 		log.Printf("INFO: migrated database to schema v%d (backup: %s)", schemaVersion, backupPath)
 	}
 
-	// The migration committed, so the backup from this run is the recovery
-	// point; older attempts are superseded. A failure above returns before
-	// this point and keeps every backup.
+	// Only a run that actually changed the schema may promote its snapshot to
+	// be the single recovery point; older attempts are superseded. A run that
+	// found the work already done must never prune: its snapshot may already
+	// have the new schema, and the copy it would delete is the only
+	// pre-migration recovery point. A failure above returns before this point
+	// and keeps every backup.
 	if backupPath != "" {
-		if err := pruneMigrationBackups(backupPath); err != nil {
-			log.Printf("WARN: could not prune older migration backups: %v", err)
+		if changed {
+			if err := promoteMigrationBackup(backupPath); err != nil {
+				log.Printf("WARN: could not prune older migration backups: %v", err)
+			}
+		} else if err := releaseNoOpSnapshot(backupPath); err != nil {
+			log.Printf("WARN: could not release the unused migration snapshot: %v", err)
 		}
 	}
 	return nil
 }
 
-func migrateCheckpointSchema(ctx context.Context, q migrationRunner, version int) error {
+// migrateCheckpointSchema adds the v4 session columns. changed reports whether
+// this call really altered the schema: the caller only treats the run's backup
+// as a recovery point when this run is the one that changed something. The
+// version stamp and the index alone are not schema changes.
+func migrateCheckpointSchema(ctx context.Context, q migrationRunner, version int) (changed bool, err error) {
 	for _, table := range []string{"sessions", "active_session"} {
-		shape, err := inspectTable(ctx, q, table)
-		if err != nil {
-			return err
+		shape, inspectErr := inspectTable(ctx, q, table)
+		if inspectErr != nil {
+			return false, inspectErr
 		}
 		if !shape.exists {
 			continue
@@ -418,20 +456,21 @@ func migrateCheckpointSchema(ctx context.Context, q migrationRunner, version int
 			if shape.has(column.name) {
 				continue
 			}
-			if _, err := q.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column.name+` `+column.definition); err != nil {
-				return err
+			if _, execErr := q.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column.name+` `+column.definition); execErr != nil {
+				return false, execErr
 			}
+			changed = true
 		}
 	}
 	if _, err := q.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_session_slice ON sessions(slice_id) WHERE slice_id <> ''`); err != nil {
-		return err
+		return false, err
 	}
 	if version <= schemaVersion {
 		if _, err := q.ExecContext(ctx, `INSERT INTO config(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, schemaVersionKey, strconv.Itoa(schemaVersion), time.Now().Unix()); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 func setSchemaVersion(v int) error {

@@ -110,6 +110,67 @@ func TestMigrateFailurePreservesBackups(t *testing.T) {
 	}
 }
 
+// TestMigrationBackupPromotionRequiresPreChangeCopy pins both guards around
+// migration backup cleanup: a snapshot that already has the current schema is
+// never allowed to promote itself and delete an older legacy copy, and a no-op
+// process releases its own snapshot only when that snapshot is provably
+// current - never a pre-migration copy.
+func TestMigrationBackupPromotionRequiresPreChangeCopy(t *testing.T) {
+	dir := setupStorageEnv(t)
+
+	legacy := filepath.Join(dir, "focusd", "focusd.db."+strings.Repeat("c", 32)+".pre-v3")
+	raw, err := sql.Open("sqlite", legacy)
+	if err != nil {
+		t.Fatalf("failed to create the legacy copy: %v", err)
+	}
+	if _, err := raw.Exec(`
+		CREATE TABLE apps_daily (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			date TEXT NOT NULL,
+			app_name TEXT NOT NULL,
+			exe_name TEXT NOT NULL,
+			total_duration_secs INTEGER DEFAULT 0,
+			open_count INTEGER DEFAULT 0,
+			UNIQUE(date, exe_name)
+		)
+	`); err != nil {
+		raw.Close()
+		t.Fatalf("failed to shape the legacy copy: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("failed to close the legacy copy: %v", err)
+	}
+
+	current, err := backupDatabaseFile()
+	if err != nil {
+		t.Fatalf("failed to snapshot the current database: %v", err)
+	}
+	if current == "" {
+		t.Fatal("no snapshot of the current database was produced")
+	}
+
+	if err := promoteMigrationBackup(current); err != nil {
+		t.Fatalf("promoteMigrationBackup failed: %v", err)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Errorf("a current-schema snapshot pruned the legacy recovery copy: %v", err)
+	}
+
+	if err := releaseNoOpSnapshot(legacy); err != nil {
+		t.Fatalf("releaseNoOpSnapshot failed on a pre-change copy: %v", err)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Errorf("a pre-change snapshot was released: %v", err)
+	}
+
+	if err := releaseNoOpSnapshot(current); err != nil {
+		t.Fatalf("releaseNoOpSnapshot failed: %v", err)
+	}
+	if _, err := os.Stat(current); !os.IsNotExist(err) {
+		t.Errorf("the current-schema snapshot was not released: %v", err)
+	}
+}
+
 // TestMigrateWithoutNewBackupKeepsExistingCopy pins that pruning never runs
 // without a newer verified copy: a no-op migration leaves the only backup
 // alone.

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -108,6 +109,25 @@ func seedBulkLegacyRows(t *testing.T, raw *sql.DB, dates, appsPerDate int) {
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("bulk seed commit failed: %v", err)
 	}
+}
+
+// describeMigrationBackup summarises a surviving backup for failure messages:
+// whether it is readable and which migration-era columns it already has.
+func describeMigrationBackup(path string) string {
+	backup, err := sql.Open("sqlite", path)
+	if err != nil {
+		return fmt.Sprintf("unopenable: %v", err)
+	}
+	defer backup.Close()
+	var integrity string
+	if err := backup.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		return fmt.Sprintf("unreadable: %v", err)
+	}
+	shape, err := inspectTable(context.Background(), backup, "apps_daily")
+	if err != nil {
+		return fmt.Sprintf("integrity=%s apps_daily unreadable: %v", integrity, err)
+	}
+	return fmt.Sprintf("integrity=%s apps_daily exists=%v app_id=%v", integrity, shape.exists, shape.has("app_id"))
 }
 
 func waitForFiles(t *testing.T, deadline time.Duration, paths ...string) {
@@ -226,14 +246,26 @@ func TestConcurrentInitOnLegacyDatabase(t *testing.T) {
 		}
 	}
 
-	// Both processes took a snapshot before one of them won the migration
-	// lock, and each prunes while pinning its own. Serialising that decision
-	// must leave exactly one recovery copy, not zero.
+	// Both processes may take a snapshot before one of them wins the migration
+	// lock. Only the winner may prune, so exactly one recovery copy survives -
+	// and it must be the winner's pre-change copy, not a snapshot taken after
+	// the migration by the process that then found nothing to do. A copy with
+	// the new schema would make the "backup" useless for recovery.
 	backups, err := filepath.Glob(filepath.Join(dir, "focusd", "focusd.db.*.pre-v3"))
 	if err != nil {
 		t.Fatalf("failed to list migration backups: %v", err)
 	}
 	if len(backups) != 1 {
+		for _, path := range backups {
+			var mod time.Time
+			if info, statErr := os.Stat(path); statErr == nil {
+				mod = info.ModTime()
+			}
+			t.Logf("surviving backup %s (mod %v): %s", path, mod, describeMigrationBackup(path))
+		}
+		for i := range outputs {
+			t.Logf("helper %d output:\n%s", i, outputs[i].String())
+		}
 		t.Fatalf("migration backups after two concurrent migrations = %v; want exactly one", backups)
 	}
 	backup, err := sql.Open("sqlite", backups[0])
@@ -247,5 +279,23 @@ func TestConcurrentInitOnLegacyDatabase(t *testing.T) {
 	}
 	if integrity != "ok" {
 		t.Errorf("surviving backup integrity = %q; want ok", integrity)
+	}
+
+	// The surviving copy must still have the legacy shape: app identity and
+	// checkpoint columns only exist after the migration, so any of them proves
+	// the copy was taken too late to be a recovery point.
+	ctx := context.Background()
+	for _, tc := range []struct{ table, column string }{
+		{"apps_daily", "app_id"},
+		{"browsing_daily", "site_name"},
+		{"sessions", "session_id"},
+	} {
+		shape, err := inspectTable(ctx, backup, tc.table)
+		if err != nil {
+			t.Fatalf("failed to inspect %s in the surviving backup: %v", tc.table, err)
+		}
+		if shape.exists && shape.has(tc.column) {
+			t.Errorf("surviving backup has %s.%s: it was taken after the migration", tc.table, tc.column)
+		}
 	}
 }
