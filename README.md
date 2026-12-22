@@ -236,7 +236,7 @@ focusd is built for privacy by design:
 
 ## Building from Source
 
-**Requirements.** Windows and Go **1.26.11 or newer**. The release workflow uses **Go 1.27.4**, specified by the `toolchain` directive in `go.mod`. Install NSIS and add `makensis` to `PATH` to build the installer.
+**Requirements.** Windows and Go **1.26.11 or newer**. The release workflow uses **Go 1.27.5**, specified by the `toolchain` directive in `go.mod`. Install NSIS and add `makensis` to `PATH` to build the installer.
 
 Run `.\tests\windows-sandbox\run.ps1` from PowerShell on a host with Windows Sandbox enabled. It builds the current checkout, then checks startup choices, verified silent upgrades, notifications, and registry cleanup in a disposable guest.
 
