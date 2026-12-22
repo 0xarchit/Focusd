@@ -19,8 +19,8 @@ const IPCAddress = "127.0.0.1:48321"
 // exercise the deadline without waiting the production budget.
 var ipcCallTimeout = 5 * time.Second
 
-// ErrDaemonStopped reports discovery that no live daemon owns. Callers treat it
-// as "not running" instead of an unknown failure.
+// ErrDaemonStopped reports that no live daemon owns the endpoint. Call returns
+// it only before sending the request.
 var ErrDaemonStopped = errors.New("focusd daemon is not running")
 
 func SendIPCCmd(cmd string) bool {

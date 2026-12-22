@@ -1,13 +1,11 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,47 +29,38 @@ func migrationBackups(dir string) []string {
 	return matches
 }
 
-// TestMigrateSuccessPrunesOlderBackups pins the success path: once a migration
-// commits, its verified backup supersedes earlier copies of the same schema.
-func TestMigrateSuccessPrunesOlderBackups(t *testing.T) {
+func TestMigrateKeepsSameSchemaBackupWithDifferentHistory(t *testing.T) {
 	dir := setupStorageEnv(t)
 	createLegacySchema(t)
 	seedLegacyRows(t)
 
-	var stale []string
-	for range 3 {
-		path, err := backupDatabaseFile()
-		if err != nil {
-			t.Fatal(err)
-		}
-		stale = append(stale, path)
-	}
-
-	if err := Migrate(); err != nil {
-		t.Fatalf("Migrate failed: %v", err)
-	}
-
-	matches := migrationBackups(dir)
-	if len(matches) != 1 {
-		t.Fatalf("migration backups after success = %v; want exactly one", matches)
-	}
-	for _, old := range stale {
-		if _, err := os.Stat(old); !os.IsNotExist(err) {
-			t.Errorf("stale backup %s survived a successful migration", old)
-		}
-	}
-	content, err := os.ReadFile(matches[0])
-	if err != nil || !bytes.HasPrefix(content, []byte("SQLite format 3\x00")) {
-		t.Fatalf("kept backup is not a database: %v", err)
-	}
-	check, err := sql.Open("sqlite", matches[0])
+	earlier, err := backupDatabaseFile()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer check.Close()
-	var result string
-	if err := check.QueryRow(`PRAGMA integrity_check`).Scan(&result); err != nil || result != "ok" {
-		t.Errorf("kept backup integrity = %q, %v; want ok", result, err)
+	// A retry can start with the same schema and different history, such as
+	// when the live database has been restored from another copy.
+	if _, err := db.Exec(`DELETE FROM browsing_daily WHERE domain_or_title = 'GitHub'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if paths := migrationBackups(dir); len(paths) != 2 {
+		t.Fatalf("expected both migration snapshots, got %v", paths)
+	}
+	if _, err := os.Stat(earlier); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := sql.Open("sqlite", readOnlyURI(earlier))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var count int
+	err = backup.QueryRow(`SELECT COUNT(*) FROM browsing_daily WHERE domain_or_title = 'GitHub'`).Scan(&count)
+	if err != nil || count != 1 {
+		t.Fatalf("the earlier copy lost unique history: count = %d, err = %v", count, err)
 	}
 }
 
@@ -102,14 +91,6 @@ func TestMigrateFromV3KeepsLegacyRollbackCopy(t *testing.T) {
 	if err := setSchemaVersion(3); err != nil {
 		t.Fatal(err)
 	}
-	v3, err := backupDatabaseFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	v3Schema, err := readRollbackSchema(v3)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	if err := Migrate(); err != nil {
 		t.Fatal(err)
@@ -117,9 +98,6 @@ func TestMigrateFromV3KeepsLegacyRollbackCopy(t *testing.T) {
 	matches := migrationBackups(dir)
 	if len(matches) != 3 {
 		t.Fatalf("want legacy, pre-v4, and unreadable backups, got %v", matches)
-	}
-	if _, err := os.Stat(v3); !os.IsNotExist(err) {
-		t.Fatalf("older pre-v4 copy survived rotation: %v", err)
 	}
 	if _, err := os.Stat(unreadable); err != nil {
 		t.Fatalf("unreadable backup disappeared: %v", err)
@@ -138,9 +116,18 @@ func TestMigrateFromV3KeepsLegacyRollbackCopy(t *testing.T) {
 		if path == legacy || path == unreadable {
 			continue
 		}
-		schema, err := readRollbackSchema(path)
-		if err != nil || !reflect.DeepEqual(schema, v3Schema) {
-			t.Fatalf("backup %s does not match the pre-v4 schema: %v", path, err)
+		preV4, err := sql.Open("sqlite", readOnlyURI(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer preV4.Close()
+		version, err := schemaVersionOn(context.Background(), preV4)
+		if err != nil || version != 3 {
+			t.Fatalf("pre-v4 backup version = %d, %v; want 3", version, err)
+		}
+		sessions, err := inspectTable(context.Background(), preV4, "sessions")
+		if err != nil || !sessions.has("app_id") || sessions.has("session_id") {
+			t.Fatalf("pre-v4 backup has unexpected sessions schema: %v, %v", sessions, err)
 		}
 	}
 	if version, err := currentSchemaVersion(); err != nil || version != schemaVersion {
@@ -185,70 +172,7 @@ func TestMigrateFailurePreservesBackups(t *testing.T) {
 	}
 }
 
-// TestMigrationBackupPromotionRequiresPreChangeCopy pins both guards around
-// migration backup cleanup: a snapshot that already has the current schema is
-// never allowed to promote itself and delete an older legacy copy, and a no-op
-// process releases its own snapshot only when that snapshot is provably
-// current - never a pre-migration copy.
-func TestMigrationBackupPromotionRequiresPreChangeCopy(t *testing.T) {
-	dir := setupStorageEnv(t)
-
-	legacy := filepath.Join(dir, "focusd", "focusd.db."+strings.Repeat("c", 32)+".pre-v3")
-	raw, err := sql.Open("sqlite", legacy)
-	if err != nil {
-		t.Fatalf("failed to create the legacy copy: %v", err)
-	}
-	if _, err := raw.Exec(`
-		CREATE TABLE apps_daily (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			date TEXT NOT NULL,
-			app_name TEXT NOT NULL,
-			exe_name TEXT NOT NULL,
-			total_duration_secs INTEGER DEFAULT 0,
-			open_count INTEGER DEFAULT 0,
-			UNIQUE(date, exe_name)
-		)
-	`); err != nil {
-		raw.Close()
-		t.Fatalf("failed to shape the legacy copy: %v", err)
-	}
-	if err := raw.Close(); err != nil {
-		t.Fatalf("failed to close the legacy copy: %v", err)
-	}
-
-	current, err := backupDatabaseFile()
-	if err != nil {
-		t.Fatalf("failed to snapshot the current database: %v", err)
-	}
-	if current == "" {
-		t.Fatal("no snapshot of the current database was produced")
-	}
-
-	if err := promoteMigrationBackup(current); err != nil {
-		t.Fatalf("promoteMigrationBackup failed: %v", err)
-	}
-	if _, err := os.Stat(legacy); err != nil {
-		t.Errorf("a current-schema snapshot pruned the legacy recovery copy: %v", err)
-	}
-
-	if err := releaseNoOpSnapshot(legacy); err != nil {
-		t.Fatalf("releaseNoOpSnapshot failed on a pre-change copy: %v", err)
-	}
-	if _, err := os.Stat(legacy); err != nil {
-		t.Errorf("a pre-change snapshot was released: %v", err)
-	}
-
-	if err := releaseNoOpSnapshot(current); err != nil {
-		t.Fatalf("releaseNoOpSnapshot failed: %v", err)
-	}
-	if _, err := os.Stat(current); !os.IsNotExist(err) {
-		t.Errorf("the current-schema snapshot was not released: %v", err)
-	}
-}
-
-// TestMigrateWithoutNewBackupKeepsExistingCopy pins that pruning never runs
-// without a newer verified copy: a no-op migration leaves the only backup
-// alone.
+// A no-op migration leaves existing recovery copies available.
 func TestMigrateWithoutNewBackupKeepsExistingCopy(t *testing.T) {
 	dir := setupStorageEnv(t)
 	only := filepath.Join(dir, "focusd", "focusd.db."+strings.Repeat("b", 32)+".pre-v3")

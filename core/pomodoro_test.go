@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func TestChangePomodoroFallsBackOfflineWhenDaemonUnreachable(t *testing.T) {
 	t.Cleanup(func() { pomodoroEndpoint, pomodoroCall = originalEndpoint, originalCall })
 	pomodoroEndpoint = func() (coreapi.Endpoint, error) { return coreapi.Endpoint{}, nil }
 	pomodoroCall = func(coreapi.Request) (coreapi.Response, error) {
-		return coreapi.Response{}, errors.New("dial tcp 127.0.0.1: connection refused")
+		return coreapi.Response{}, coreapi.ErrDaemonStopped
 	}
 
 	if err := ChangePomodoro(true, 5); err != nil {
@@ -91,5 +92,36 @@ func TestChangePomodoroReturnsDaemonRejection(t *testing.T) {
 	}
 	if coreapi.LoadPomodoroStateFresh().Active {
 		t.Fatal("a daemon rejection was bypassed by an offline write")
+	}
+}
+
+func TestChangePomodoroDoesNotReplayStopAfterLostReply(t *testing.T) {
+	setupTestDB(t)
+	originalEndpoint, originalCall := pomodoroEndpoint, pomodoroCall
+	t.Cleanup(func() { pomodoroEndpoint, pomodoroCall = originalEndpoint, originalCall })
+	pomodoroEndpoint = func() (coreapi.Endpoint, error) { return coreapi.Endpoint{Generation: "daemon-a"}, nil }
+	if err := coreapi.StartPomodoro(25); err != nil {
+		t.Fatal(err)
+	}
+	pomodoroCall = func(req coreapi.Request) (coreapi.Response, error) {
+		if req.Command != "timer-stop" || req.Generation != "daemon-a" {
+			t.Fatalf("unexpected timer request: %+v", req)
+		}
+		if err := coreapi.StopPomodoro(); err != nil {
+			t.Fatal(err)
+		}
+		if err := coreapi.StartPomodoro(12); err != nil {
+			t.Fatal(err)
+		}
+		return coreapi.Response{}, io.EOF
+	}
+
+	err := ChangePomodoro(false, 0)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("timer stop lost the transport error: %v", err)
+	}
+	state := coreapi.LoadPomodoroStateFresh()
+	if !state.Active || state.Duration != 12 {
+		t.Fatalf("offline fallback changed the replacement timer: %+v", state)
 	}
 }

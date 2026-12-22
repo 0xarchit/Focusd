@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,126 +10,12 @@ import (
 
 // Backup lifecycle:
 //   - A migration writes a verified pre-migration copy next to the database
-//     (focusd.db.<id>.pre-v3). Only a run that actually changed the schema may
-//     replace earlier snapshots of the same rollback schema. Snapshots for
-//     different or unreadable schemas remain available. A run that found the
-//     work already done releases only its own provably current snapshot. A
-//     failed migration keeps its copy because it may be the only recovery point.
+//     (focusd.db.<id>.pre-v3). Keep every published copy, since backups with
+//     the same schema may contain different tracking history.
 //   - A history reset writes backups/focusd-<id>.db. Only snapshots referenced
 //     by committed reset receipts count toward the resetBackupLimit. An
 //     interrupted attempt cannot evict an earlier recovery point.
 const resetBackupLimit = 2
-
-// promoteMigrationBackup keeps the verified pre-change snapshot and replaces
-// only snapshots compatible with its rollback target.
-func promoteMigrationBackup(keep string) error {
-	if keep == "" {
-		return nil
-	}
-	dbPath, err := GetDBPath()
-	if err != nil {
-		return err
-	}
-	lock, err := lockBackupPrune(dbPath)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-
-	keep = filepath.Clean(keep)
-	paths, err := listBackupFiles(dbPath + ".*" + migrationBackupSuffix)
-	if err != nil || !slices.Contains(paths, keep) {
-		return err
-	}
-	preChange, err := backupNeedsMigration(keep)
-	if err != nil || !preChange {
-		return err
-	}
-	target, err := readRollbackSchema(keep)
-	if err != nil {
-		return err
-	}
-	for _, path := range paths {
-		if path == keep {
-			continue
-		}
-		other, err := readRollbackSchema(path)
-		if err != nil || other.version != target.version || !slices.Equal(other.objects, target.objects) {
-			continue
-		}
-		if err := removeBackup(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type rollbackSchema struct {
-	version sql.NullString
-	objects []struct{ kind, name, definition string }
-}
-
-// Exact schema definitions are a conservative compatibility check. In
-// particular, a snapshot taken between the v3 identity rebuild and the v4
-// checkpoint migration cannot substitute for the original legacy tables.
-func readRollbackSchema(path string) (rollbackSchema, error) {
-	var schema rollbackSchema
-	backup, err := sql.Open("sqlite", readOnlyURI(path))
-	if err != nil {
-		return schema, err
-	}
-	defer backup.Close()
-
-	err = backup.QueryRow(`SELECT value FROM config WHERE key = ?`, schemaVersionKey).Scan(&schema.version)
-	if err != nil && err != sql.ErrNoRows {
-		return schema, err
-	}
-	rows, err := backup.Query(`SELECT type, name, sql FROM sqlite_schema
-		WHERE name NOT GLOB 'sqlite_*' AND sql IS NOT NULL ORDER BY type, name`)
-	if err != nil {
-		return schema, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var object struct{ kind, name, definition string }
-		if err := rows.Scan(&object.kind, &object.name, &object.definition); err != nil {
-			return schema, err
-		}
-		schema.objects = append(schema.objects, object)
-	}
-	return schema, rows.Err()
-}
-
-// releaseNoOpSnapshot removes the snapshot this process took even though it
-// found nothing to migrate once it held the lock - another process had already
-// done the work. The file is deleted only when it is provably current: it then
-// holds no history the live database does not, so it is not a recovery point.
-// A snapshot that still looks pre-migration is always kept, because a process
-// that made no change has no authority to prune one.
-func releaseNoOpSnapshot(path string) error {
-	if path == "" {
-		return nil
-	}
-	dbPath, err := GetDBPath()
-	if err != nil {
-		return err
-	}
-	// Hold the prune lock while the snapshot is read and removed. A
-	// concurrent prune would otherwise try to delete it while it is open -
-	// Windows refuses that - and the shape decision must not race a file
-	// that can disappear underneath it.
-	lock, err := lockBackupPrune(dbPath)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-
-	preChange, err := backupNeedsMigration(path)
-	if err != nil || preChange {
-		return nil
-	}
-	return removeBackup(path)
-}
 
 // pruneResetBackups rotates the recovery points of committed history wipes.
 func pruneResetBackups(keep string) error {

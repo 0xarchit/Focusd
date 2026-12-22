@@ -175,8 +175,9 @@ func TestIdlePollExcludesIdleTime(t *testing.T) {
 	readIdleSeconds = func() (int, error) { return 300, nil }
 	t.Cleanup(func() { readIdleSeconds = original })
 
-	tracker := &Tracker{pollInterval: time.Second}
-	start := time.Now().Add(-time.Hour)
+	now := time.Date(2026, time.June, 26, 12, 0, 0, 0, time.Local)
+	tracker := &Tracker{pollInterval: time.Second, now: func() time.Time { return now }}
+	start := now.Add(-time.Hour)
 	tracker.currentSession = &activeSession{
 		AppName:     "TestApp",
 		ExeName:     "test.exe",
@@ -195,9 +196,8 @@ func TestIdlePollExcludesIdleTime(t *testing.T) {
 		t.Fatalf("expected 1 flushed session, got %d", len(tracker.pendingSessions))
 	}
 	s := tracker.pendingSessions[0]
-	// 3600s of session minus the 300s idle tail, allowing timer slack.
-	if s.DurationSecs < 3290 || s.DurationSecs > 3310 {
-		t.Errorf("billed duration = %d; want ~3300 (idle tail excluded)", s.DurationSecs)
+	if s.DurationSecs != 3300 {
+		t.Errorf("billed duration = %d; want 3300 (idle tail excluded)", s.DurationSecs)
 	}
 }
 

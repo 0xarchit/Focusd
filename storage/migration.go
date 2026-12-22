@@ -290,25 +290,6 @@ func readOnlyURI(path string) string {
 	return (&url.URL{Scheme: "file", Path: slashPath, RawQuery: "mode=ro"}).String()
 }
 
-// backupNeedsMigration reports whether the database at path still needs any
-// schema migration. It gates every cleanup decision: only a copy that predates
-// the change is a recovery point, so a copy that already has the current
-// schema may never displace an older one, and releasing a copy is only safe
-// when this check proves it holds nothing the live database does not.
-func backupNeedsMigration(path string) (bool, error) {
-	backup, err := sql.Open("sqlite", readOnlyURI(path))
-	if err != nil {
-		return false, err
-	}
-	defer backup.Close()
-
-	needs, err := inspectMigration(context.Background(), backup)
-	if err != nil {
-		return false, err
-	}
-	return needs.any(), nil
-}
-
 // copyFile copies srcPath to destPath, creating the destination exclusively so
 // a partial copy can never be mistaken for a good backup.
 func copyFile(srcPath, destPath string) error {
@@ -439,28 +420,12 @@ func Migrate() error {
 		log.Printf("INFO: migrated database to schema v%d (backup: %s)", schemaVersion, backupPath)
 	}
 
-	// Only a run that actually changed the schema may promote its snapshot to
-	// be the recovery point for the same rollback schema. A run that
-	// found the work already done must never prune: its snapshot may already
-	// have the new schema, and the copy it would delete is the only
-	// pre-migration recovery point. A failure above returns before this point
-	// and keeps every backup.
-	if backupPath != "" {
-		if changed {
-			if err := promoteMigrationBackup(backupPath); err != nil {
-				log.Printf("WARN: could not prune older migration backups: %v", err)
-			}
-		} else if err := releaseNoOpSnapshot(backupPath); err != nil {
-			log.Printf("WARN: could not release the unused migration snapshot: %v", err)
-		}
-	}
 	return nil
 }
 
 // migrateCheckpointSchema adds the v4 session columns. changed reports whether
-// this call really altered the schema: the caller only treats the run's backup
-// as a recovery point when this run is the one that changed something. The
-// version stamp and the index alone are not schema changes.
+// this call altered the table layout. The version stamp and index alone do
+// not change the layout.
 func migrateCheckpointSchema(ctx context.Context, q migrationRunner, version int) (changed bool, err error) {
 	for _, table := range []string{"sessions", "active_session"} {
 		shape, inspectErr := inspectTable(ctx, q, table)

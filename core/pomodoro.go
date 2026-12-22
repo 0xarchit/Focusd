@@ -50,8 +50,8 @@ func ChangePomodoro(start bool, minutes int) error {
 	if start {
 		command = "timer-start"
 	}
-	if _, err := pomodoroEndpoint(); err == nil {
-		response, err := pomodoroCall(coreapi.Request{Command: command, DurationMinutes: minutes})
+	if endpoint, err := pomodoroEndpoint(); err == nil {
+		response, err := pomodoroCall(coreapi.Request{Command: command, DurationMinutes: minutes, Generation: endpoint.Generation})
 		if err == nil {
 			if !response.OK {
 				return fmt.Errorf("%s", response.Error)
@@ -64,9 +64,11 @@ func ChangePomodoro(start bool, minutes int) error {
 			// instead of writing the timer behind its back.
 			return err
 		}
-		// The endpoint is stale or unreachable, so no daemon owns the timer.
-		// Fall through to the offline path, which must acquire the profile
-		// lock before writing.
+		// Call only reports ErrDaemonStopped before sending. A lost reply
+		// may follow a committed change, so replay could modify another timer.
+		if !errors.Is(err, coreapi.ErrDaemonStopped) {
+			return fmt.Errorf("timer change outcome is unknown: %w", err)
+		}
 	}
 	profileLock, err := system.AcquireProfileLock()
 	if err != nil {
