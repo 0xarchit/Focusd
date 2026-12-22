@@ -41,24 +41,23 @@ const persistInterval = 30 * time.Second
 type Tracker struct {
 	writeCheckpoint func([]*storage.Session, *storage.ActiveSessionRecord) error
 	// now is the wall-clock seam; nil means time.Now.
-	now               func() time.Time
-	ipcHandlers       sync.WaitGroup
-	ipcDone           chan struct{}
-	calendarFactory   func() (*sessionCalendar, error)
-	calendarErr       error
-	sessionWriteErr   error
-	rejectedIntervals int
-	controller        *daemonController
-	checkpointMu      sync.Mutex
-	mu                sync.Mutex
-	currentSession    *activeSession
-	pollInterval      time.Duration
-	pendingSessions   []*storage.Session
-	ctx               context.Context
-	cancel            context.CancelFunc
-	ipcToken          string
-	lastPollAt        time.Time
-	lastPersistAt     time.Time
+	now             func() time.Time
+	ipcHandlers     sync.WaitGroup
+	ipcDone         chan struct{}
+	calendarFactory func() (*sessionCalendar, error)
+	calendarErr     error
+	sessionWriteErr error
+	controller      *daemonController
+	checkpointMu    sync.Mutex
+	mu              sync.Mutex
+	currentSession  *activeSession
+	pollInterval    time.Duration
+	pendingSessions []*storage.Session
+	ctx             context.Context
+	cancel          context.CancelFunc
+	ipcToken        string
+	lastPollAt      time.Time
+	lastPersistAt   time.Time
 
 	persistedAppName     string
 	persistedExeName     string
@@ -366,7 +365,6 @@ func (t *Tracker) writeActiveSession(force bool) error {
 		err = errors.Join(err, archiveErr)
 		t.mu.Lock()
 		t.sessionWriteErr = err
-		t.rejectedIntervals += len(quarantined)
 		t.pendingSessions = dropSessions(t.pendingSessions, quarantined)
 		t.mu.Unlock()
 		log.Printf("ERROR: failed to save active session: %v", err)
@@ -376,7 +374,6 @@ func (t *Tracker) writeActiveSession(force bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.sessionWriteErr = archiveErr
-	t.rejectedIntervals += len(quarantined)
 	finished := make(map[*storage.Session]bool, len(remaining)+len(quarantined))
 	for _, session := range remaining {
 		finished[session] = true
@@ -404,14 +401,6 @@ func (t *Tracker) writeActiveSession(force bool) error {
 	t.lastPersistAt = now
 	t.persistWrites++
 	return archiveErr
-}
-
-// rejectedIntervalWarning must be read under t.mu.
-func (t *Tracker) rejectedIntervalWarning() string {
-	if t.rejectedIntervals == 0 {
-		return ""
-	}
-	return fmt.Sprintf("tracking intervals saved for recovery and excluded from totals: %d", t.rejectedIntervals)
 }
 
 // dropSessions removes the marked pointers from a pending queue in place.

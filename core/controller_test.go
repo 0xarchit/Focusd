@@ -197,24 +197,34 @@ func TestControllerReportsSessionWriteFailureUntilRecovery(test *testing.T) {
 	}
 }
 
-func TestControllerReportsRejectedIntervalsOnFlushAndStop(t *testing.T) {
+func TestControllerReportsRejectedIntervalsAfterRestart(t *testing.T) {
 	c := testController(t)
 	now := time.Now().Truncate(time.Second)
 	c.tracker.pendingSessions = []*storage.Session{
 		{SessionID: "rejected", AppName: "App", ExeName: "app.exe", StartTime: now.Add(-time.Minute), EndTime: now, DurationSecs: 1, Date: dateStr(now)},
 	}
-	for _, command := range []string{"flush", "status", "stop"} {
+	if response := c.handle(controllerCommand("flush")); response.OK || !strings.Contains(response.Error, "excluded from totals: 1") {
+		t.Fatalf("initial flush hid the rejected interval: %+v", response)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	c.tracker = &Tracker{ipcToken: "test-token"}
+	for _, command := range []string{"status", "flush", "stop"} {
 		response := c.handle(controllerCommand(command))
 		if command == "status" {
 			var status daemonStatus
 			if err := json.Unmarshal(response.Data, &status); err != nil ||
 				!response.OK || !strings.Contains(status.Warning, "excluded from totals: 1") {
-				t.Fatalf("checkpoint warning missing from status: %+v, %v", status, err)
+				t.Fatalf("checkpoint warning missing from status after restart: %+v, %v", status, err)
 			}
 			continue
 		}
 		if response.OK || response.State != "failed" || !strings.Contains(response.Error, "excluded from totals: 1") {
-			t.Fatalf("%s hid the rejected interval: %+v", command, response)
+			t.Fatalf("%s hid the rejected interval after restart: %+v", command, response)
 		}
 	}
 	if !c.pendingStop {

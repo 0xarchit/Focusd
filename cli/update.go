@@ -390,12 +390,13 @@ func prepareUpdateProcesses() (func() error, error) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	_, stopErr := updateRPC(coreapi.Request{Command: "stop", Generation: endpoint.Generation})
-	if !coreapi.StopAccepted(stopErr) {
+	var uncertain *coreapi.IPCOutcomeError
+	if !coreapi.StopAccepted(stopErr) && !errors.As(stopErr, &uncertain) {
 		return nil, fmt.Errorf("stop daemon before update: %w", stopErr)
 	}
 
-	// An acknowledged stop can outlive preparation, especially during a reset.
-	// If installation aborts, wait for that shutdown before restoring tracking.
+	// A stop can outlive preparation even if the IPC reply was lost.
+	// If installation aborts, wait for shutdown before restoring tracking.
 	control := shutdownControl{call: updateRPC, count: updateCount, now: updateNow, wait: updateWait, start: updateStartDaemon}
 	restart := func() error { return control.restoreTracking(endpoint.ExePath) }
 	if stopErr != nil {

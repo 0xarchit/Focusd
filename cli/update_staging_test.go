@@ -251,6 +251,7 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		stop        coreapi.Response
+		stopErr     error
 		exitsAt     time.Duration
 		wantRestart bool
 		wantManual  bool
@@ -259,6 +260,9 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 		{name: "old daemon outlives recovery wait", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 2 * time.Minute, wantManual: true},
 		{name: "persistence failed while stopping", stop: coreapi.Response{State: "failed", Error: "checkpoint failed"}, exitsAt: time.Second, wantRestart: true},
 		{name: "guarded stop", stop: coreapi.Response{State: "guarded", Error: "clock unavailable"}, exitsAt: time.Second, wantRestart: true},
+		{name: "lost stop reply before original exits", stopErr: &coreapi.IPCOutcomeError{Err: os.ErrDeadlineExceeded}, exitsAt: 8 * time.Second, wantRestart: true},
+		{name: "stop delivery unknown and daemon stays up", stopErr: &coreapi.IPCOutcomeError{Err: io.EOF}, exitsAt: 2 * time.Minute, wantManual: true},
+		{name: "stop never sent", stopErr: coreapi.ErrDaemonStopped},
 		{name: "stop refused", stop: coreapi.Response{State: "busy", Error: "reset running"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -287,6 +291,9 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 				case "shutdown-clients", "status":
 					return coreapi.Response{OK: true, Data: json.RawMessage("{\"active_clients\":0}")}, nil
 				case "stop":
+					if tc.stopErr != nil {
+						return tc.stop, tc.stopErr
+					}
 					if !tc.stop.OK {
 						return tc.stop, &coreapi.RPCError{Response: tc.stop}
 					}

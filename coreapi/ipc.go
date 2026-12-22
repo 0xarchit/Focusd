@@ -23,6 +23,15 @@ var ipcCallTimeout = 5 * time.Second
 // it only before sending the request.
 var ErrDaemonStopped = errors.New("focusd daemon is not running")
 
+// IPCOutcomeError means that sending began but no matching reply confirmed
+// the request outcome. The daemon may still have applied the request.
+type IPCOutcomeError struct {
+	Err error
+}
+
+func (e *IPCOutcomeError) Error() string { return e.Err.Error() }
+func (e *IPCOutcomeError) Unwrap() error { return e.Err }
+
 func SendIPCCmd(cmd string) bool {
 	response, err := Call(Request{Command: cmd})
 	return err == nil && response.OK
@@ -84,13 +93,13 @@ func Call(request Request) (Response, error) {
 	}
 
 	if err := writeEnvelope(conn, request); err != nil {
-		return response, err
+		return response, &IPCOutcomeError{Err: err}
 	}
 	if err := readEnvelope(conn, &response); err != nil {
-		return response, err
+		return response, &IPCOutcomeError{Err: err}
 	}
 	if response.Version != ProtocolVersion || response.Generation != request.Generation || response.RequestID != request.RequestID {
-		return response, fmt.Errorf("daemon response identity does not match request")
+		return response, &IPCOutcomeError{Err: errors.New("daemon response identity does not match request")}
 	}
 	if !response.OK {
 		return response, &RPCError{Response: response}

@@ -178,8 +178,9 @@ func TestCallRejectsWrongGenerationAndServerReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	trustEndpointProcess(t, endpoint)
-	if _, err := Call(Request{Command: "stop", Generation: "old"}); err == nil {
-		t.Fatal("stale generation submitted")
+	var outcome *IPCOutcomeError
+	if _, err := Call(Request{Command: "stop", Generation: "old"}); err == nil || errors.As(err, &outcome) {
+		t.Fatalf("stale generation must fail before sending: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -196,8 +197,8 @@ func TestCallRejectsWrongGenerationAndServerReply(t *testing.T) {
 		}
 		done <- WriteResponse(conn, Response{OK: true, Generation: "other", RequestID: request.RequestID})
 	}()
-	if _, err := Call(Request{Command: "status"}); err == nil {
-		t.Fatal("uncorrelated response accepted")
+	if _, err := Call(Request{Command: "status"}); !errors.As(err, &outcome) {
+		t.Fatalf("uncorrelated response must leave the outcome uncertain: %v", err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -557,9 +558,10 @@ func TestCallTimeoutIsRetryableAgainstSlowServer(t *testing.T) {
 	if _, err := Call(Request{Command: "status"}); err == nil {
 		t.Fatal("slow server did not hit the client deadline")
 	} else {
+		var outcome *IPCOutcomeError
 		var netErr net.Error
-		if !errors.As(err, &netErr) || !netErr.Timeout() {
-			t.Fatalf("err=%v; want a recognizable timeout", err)
+		if !errors.As(err, &outcome) || !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("err=%v; want a recognizable timeout with an uncertain outcome", err)
 		}
 	}
 	response, err := Call(Request{Command: "status"})

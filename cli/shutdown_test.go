@@ -189,7 +189,7 @@ func TestInstallerShutdownRejectsRelativeDirectory(t *testing.T) {
 	}
 }
 
-func TestInstallerAbortRestoresDaemonAfterAcceptedShutdown(t *testing.T) {
+func TestInstallerAbortRestoresDaemonAfterStop(t *testing.T) {
 	for _, tc := range []struct {
 		state   string
 		exitsAt time.Duration
@@ -197,6 +197,7 @@ func TestInstallerAbortRestoresDaemonAfterAcceptedShutdown(t *testing.T) {
 		{state: "deferred", exitsAt: 12 * time.Second},
 		{state: "guarded", exitsAt: time.Second},
 		{state: "failed", exitsAt: time.Second},
+		{state: "reply timeout", exitsAt: 2 * time.Second},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
 			control, _, _, _ := fakeShutdown(t)
@@ -215,6 +216,9 @@ func TestInstallerAbortRestoresDaemonAfterAcceptedShutdown(t *testing.T) {
 				}
 				stopRequested = true
 				response.State = tc.state
+				if tc.state == "reply timeout" {
+					return coreapi.Response{}, &coreapi.IPCOutcomeError{Err: os.ErrDeadlineExceeded}
+				}
 				if tc.state == "deferred" {
 					return response, nil
 				}

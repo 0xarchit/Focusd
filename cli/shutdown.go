@@ -120,7 +120,8 @@ func (control shutdownControl) prepare(directory string) error {
 		control.wait(100 * time.Millisecond)
 	}
 	_, stopErr := control.request(endpoint, "stop")
-	if !coreapi.StopAccepted(stopErr) {
+	var uncertain *coreapi.IPCOutcomeError
+	if !coreapi.StopAccepted(stopErr) && !errors.As(stopErr, &uncertain) {
 		return fmt.Errorf("stop Focusd daemon: %w", stopErr)
 	}
 	if stopErr == nil {
@@ -129,9 +130,9 @@ func (control shutdownControl) prepare(directory string) error {
 			return nil
 		}
 	}
-	// The installer will abort before modifying files. Restore the old daemon
-	// once its accepted shutdown finishes.
-	err := fmt.Errorf("installation cancelled after Focusd accepted shutdown: %w", stopErr)
+	// The installer will abort before modifying files. Wait for any pending
+	// shutdown before restoring the old daemon.
+	err := fmt.Errorf("installation cancelled during Focusd shutdown: %w", stopErr)
 	return errors.Join(err, control.restoreTracking(endpoint.ExePath))
 }
 

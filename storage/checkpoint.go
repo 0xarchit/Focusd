@@ -71,6 +71,13 @@ func SaveRejectedInterval(rejection *InvalidSessionError) error {
 	})
 }
 
+// RejectedIntervalCount reports archived intervals still retained locally.
+func RejectedIntervalCount() (int, error) {
+	var count int
+	err := db.QueryRow(`SELECT count(*) FROM config WHERE key GLOB 'rejected_interval:*'`).Scan(&count)
+	return count, err
+}
+
 // GetDataGeneration returns the epoch that owns newly collected intervals.
 func GetDataGeneration() (uint64, error) {
 	return dataGeneration(db)
