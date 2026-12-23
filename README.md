@@ -72,7 +72,7 @@ Set per-executable limits (`focusd limit chrome.exe 60`). The daemon notifies on
 Whitelisted executables are skipped entirely by the tracker (never recorded).
 
 ### Data export
-Export all history from Settings, or the selected date range with `e` in Stats. CSV and JSON files are saved to `%USERPROFILE%\Downloads`. Exports use a private Windows ACL and atomic replacement; CSV text is escaped to prevent spreadsheet formulas. You can also open the SQLite database directly at `%APPDATA%\focusd\focusd.db`.
+Export all history from Settings, or the selected date range with `e` in Stats. CSV and JSON files go to the Windows Downloads folder, with `%USERPROFILE%\Downloads` as a fallback when the configured path cannot store a private file. Exports require a volume that enforces Windows ACLs and use atomic replacement; CSV text is escaped to prevent spreadsheet formulas. You can also open the SQLite database directly at `%APPDATA%\focusd\focusd.db`.
 
 ### Auto-update
 `focusd update` checks the latest GitHub release, verifies the downloaded installer, and runs it silently. The daemon stops before installation and normally restarts when setup finishes. Run `focusd status` after setup to check tracking. If setup stopped early, the status notice tells you how to resume. The installer runs with per-user permissions.

@@ -3,6 +3,7 @@ package coreapi
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -46,9 +47,24 @@ func ExportUsage(options ExportOptions) (string, error) {
 		return "", fmt.Errorf("read export usage: %w", err)
 	}
 	stats = ApplyDisplayOverrides(stats)
-	if err := system.WritePrivateFileAtomic(path, func(w io.Writer) error {
+	write := func(w io.Writer) error {
 		return writeUsage(w, options.Format, stats)
-	}); err != nil {
+	}
+	err = system.WritePrivateFileAtomic(path, write)
+	if options.Destination == "" && errors.Is(err, system.ErrPrivateFileDestination) {
+		profile := os.Getenv("USERPROFILE")
+		if filepath.IsAbs(profile) {
+			fallback := filepath.Join(profile, "Downloads", filepath.Base(path))
+			if !strings.EqualFold(path, fallback) {
+				if fallbackErr := system.WritePrivateFileAtomic(fallback, write); fallbackErr == nil {
+					return fallback, nil
+				} else {
+					err = errors.Join(err, fmt.Errorf("profile Downloads: %w", fallbackErr))
+				}
+			}
+		}
+	}
+	if err != nil {
 		return "", fmt.Errorf("write export: %w", err)
 	}
 	return path, nil

@@ -870,11 +870,10 @@ func sliceID(sessionID string, start time.Time) string {
 // fragmented it, bumped open counts, and dropped the active_session row until
 // the next poll. Closing a session is stop's job.
 func (t *Tracker) flushForRead() error {
-	err := t.flushPendingSessions()
-	if persistErr := t.persistActiveSession(); err == nil {
-		err = persistErr
+	if err := t.flushPendingSessions(); err != nil {
+		return t.flushPendingSessions()
 	}
-	return err
+	return nil
 }
 
 func (t *Tracker) startIPCOnPort(listener net.Listener) {

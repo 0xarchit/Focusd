@@ -341,6 +341,31 @@ func TestFlushDoesNotAcknowledgeFailedPersistence(t *testing.T) {
 	}
 }
 
+func TestFlushReportsSuccessfulCheckpointRetry(t *testing.T) {
+	c := testController(t)
+	start := time.Now().Truncate(time.Second)
+	c.tracker.pendingSessions = []*storage.Session{{
+		SessionID: "flush-retry", AppName: "Editor", ExeName: "editor.exe",
+		StartTime: start, EndTime: start.Add(time.Minute), Date: dateStr(start), DurationSecs: 60,
+	}}
+	attempts := 0
+	c.tracker.writeCheckpoint = func(sessions []*storage.Session, active *storage.ActiveSessionRecord) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("first checkpoint failed")
+		}
+		return storage.WriteCheckpoint(sessions, active)
+	}
+	response := c.handle(controllerCommand("flush"))
+	if !response.OK || response.Error != "" || attempts != 2 || c.tracker.sessionWriteErr != nil || len(c.tracker.pendingSessions) != 0 {
+		t.Fatalf("flush did not report successful retry: response=%+v, attempts=%d, write error=%v", response, attempts, c.tracker.sessionWriteErr)
+	}
+	sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
+	if err != nil || len(sessions) != 1 || sessions[0].SessionID != "flush-retry" {
+		t.Fatalf("retried checkpoint did not save pending activity: %v, %v", sessions, err)
+	}
+}
+
 // TestStopReportsFailedFlushButStillStops pins that stop is honest about an
 // unsaved tail without leaving the daemon running.
 func TestStopReportsFailedFlushButStillStops(t *testing.T) {

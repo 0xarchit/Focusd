@@ -110,10 +110,15 @@ func (t *Tracker) startControlled() error {
 	t.ipcDone = make(chan struct{})
 	go t.startIPCOnPort(listener)
 	updateNoticePending := system.HasUpdateTrackingNotice()
+	updateNoticeRemovalLogged := false
 	clearUpdateNotice := func() {
 		if updateNoticePending && c.status.Error == "" {
 			if err := system.ClearUpdateTrackingNotice(); err != nil {
-				log.Printf("WARN: could not clear update tracking notice: %v", err)
+				if !updateNoticeRemovalLogged {
+					log.Printf("WARN: could not clear update tracking notice: %v", err)
+					updateNoticeRemovalLogged = true
+				}
+				return
 			}
 			updateNoticePending = false
 		}

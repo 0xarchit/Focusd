@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -181,5 +182,43 @@ func TestResolveDownloadsDirFallsBackToProfile(t *testing.T) {
 	}
 	if _, err := resolveDownloadsDir(func() (string, error) { return "", errors.New("no known folder") }, ""); err == nil {
 		t.Fatal("an empty USERPROFILE was accepted when the known folder failed")
+	}
+}
+
+func TestExportUsageFallsBackFromRelocatedDownloadsJunction(t *testing.T) {
+	setupPomodoroEnv(t)
+	profile := t.TempDir()
+	t.Setenv("USERPROFILE", profile)
+	target := t.TempDir()
+	junction := filepath.Join(t.TempDir(), "relocated")
+	t.Setenv("FOCUSD_TEST_JUNCTION", junction)
+	t.Setenv("FOCUSD_TEST_JUNCTION_TARGET", target)
+	command := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+		"New-Item -ItemType Junction -Path $env:FOCUSD_TEST_JUNCTION -Target $env:FOCUSD_TEST_JUNCTION_TARGET | Out-Null")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("create test junction: %v, %s", err, output)
+	}
+	t.Cleanup(func() { _ = os.Remove(junction) })
+	original := downloadsDir
+	t.Cleanup(func() { downloadsDir = original })
+	downloadsDir = func() (string, error) { return filepath.Join(junction, "Downloads"), nil }
+
+	for _, options := range []ExportOptions{
+		{Format: ExportCSV},
+		{Format: ExportJSON, StartDate: "2026-10-10", EndDate: "2026-10-11"},
+	} {
+		got, err := ExportUsage(options)
+		want := filepath.Join(profile, "Downloads", "focusd_export."+string(options.Format))
+		if err != nil || got != want {
+			t.Fatalf("export = %q, %v; want %q", got, err, want)
+		}
+	}
+	explicit := filepath.Join(junction, "report.csv")
+	if got, err := ExportUsage(ExportOptions{Format: ExportCSV, Destination: explicit}); got != "" || !errors.Is(err, system.ErrPrivateFileDestination) {
+		t.Fatalf("explicit path should be rejected without fallback: %q, %v", got, err)
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("export wrote through the junction: %v, %v", entries, err)
 	}
 }
