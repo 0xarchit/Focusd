@@ -339,16 +339,24 @@ func performUpdate(version string) error {
 		}
 		return err
 	}
+	if restart != nil {
+		if err := system.RecordUpdateTrackingNotice(); err != nil {
+			return errors.Join(fmt.Errorf("save update tracking notice: %w", err), restart())
+		}
+	}
 	ui.PrintStatus("Installing...", "", false)
 	if err := stage.Launch(); err != nil {
 		launchErr := fmt.Errorf("failed to start installer: %w", err)
 		if restart != nil {
-			return errors.Join(launchErr, restart())
+			if restartErr := restart(); restartErr != nil {
+				return errors.Join(launchErr, restartErr)
+			}
+			return errors.Join(launchErr, system.ClearUpdateTrackingNotice())
 		}
 		return launchErr
 	}
 
-	ui.PrintOK("Installer started silently. focusd will now close to complete the update.")
+	ui.PrintOK("Installer started silently. Focusd will now close. Run 'focusd status' after setup to check tracking.")
 	return nil
 }
 

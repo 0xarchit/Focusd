@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"focusd/coreapi"
+	"focusd/system"
 )
 
 type updateTransport func(*http.Request) (*http.Response, error)
@@ -39,6 +40,7 @@ func (stage *fakeUpdateStage) Close() error {
 
 func stubUpdateDownload(t *testing.T) {
 	t.Helper()
+	t.Setenv("APPDATA", t.TempDir())
 	originalMeta, originalDownload := metaClient, downloadClient
 	t.Cleanup(func() { metaClient, downloadClient = originalMeta, originalDownload })
 	metaClient = &http.Client{Transport: updateTransport(func(*http.Request) (*http.Response, error) {
@@ -148,6 +150,28 @@ func TestUpdateLaunchFailureRestartsVerifiedDaemon(t *testing.T) {
 	}
 	if want := []string{"launch", "restart", "close"}; !reflect.DeepEqual(events, want) {
 		t.Fatalf("events=%v, want=%v", events, want)
+	}
+}
+
+func TestUpdateRecordsStoppedTrackingBeforeInstallerHandoff(t *testing.T) {
+	stubUpdateDownload(t)
+	originalStage, originalPrepare := stageInstaller, prepareForUpdate
+	t.Cleanup(func() { stageInstaller, prepareForUpdate = originalStage, originalPrepare })
+	var events []string
+	stageInstaller = func(io.Reader, string, int64) (updateStage, error) {
+		return &fakeUpdateStage{events: &events}, nil
+	}
+	prepareForUpdate = func() (func() error, error) {
+		return func() error {
+			t.Fatal("restart should stay with the installer after launch")
+			return nil
+		}, nil
+	}
+	if err := performUpdate("3.1.1"); err != nil {
+		t.Fatal(err)
+	}
+	if !system.HasUpdateTrackingNotice() {
+		t.Fatal("status cannot report a silent installer abort after handoff")
 	}
 }
 

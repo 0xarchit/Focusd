@@ -6,6 +6,7 @@ import (
 	"focusd/core"
 	"focusd/coreapi"
 	"focusd/storage"
+	"focusd/system"
 	"focusd/ui"
 	"os"
 	"time"
@@ -67,6 +68,9 @@ func runStatus() {
 		ui.PrintInfo("Tracking: INACTIVE (daemon not running)")
 	}
 
+	if (!isRunning || daemon.Error != "") && system.HasUpdateTrackingNotice() {
+		ui.PrintWarn("Tracking was stopped for an update. If setup has finished and the daemon is stopped, run 'focusd start'.")
+	}
 	if daemon.Warning != "" {
 		ui.PrintWarn(daemon.Warning)
 	}

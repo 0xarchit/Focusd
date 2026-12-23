@@ -259,7 +259,7 @@ func TestInstallerAbortRestoresDaemonAfterStop(t *testing.T) {
 				if err != nil || restarted || warning == nil || control.now().Sub(started) < tc.exitsAt {
 					t.Fatalf("installer did not wait for accepted shutdown: err=%v, restarted=%v", err, restarted)
 				}
-			} else if err == nil || errors.Is(err, errTrackingNeedsStart) || !restarted {
+			} else if !errors.Is(err, errTrackingRestored) || errors.Is(err, errTrackingNeedsStart) || !restarted {
 				t.Fatalf("installer preparation result = %v, restarted = %v", err, restarted)
 			}
 		})
@@ -336,7 +336,7 @@ func TestRecoveryReadinessUsesRemainingBudget(t *testing.T) {
 		control.wait(min(budget, 9*time.Second+750*time.Millisecond))
 		return coreapi.Response{}, os.ErrDeadlineExceeded
 	}
-	if err := control.waitForReady(0, `C:\Focusd\focusd_daemon.exe`); !errors.Is(err, os.ErrDeadlineExceeded) {
+	if _, err := control.waitForReady(`C:\Focusd\focusd_daemon.exe`); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("readiness should time out: %v", err)
 	}
 	if elapsed := control.now().Sub(start); elapsed != 10*time.Second || !reflect.DeepEqual(budgets, []time.Duration{10 * time.Second, 150 * time.Millisecond}) {

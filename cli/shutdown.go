@@ -19,6 +19,7 @@ const (
 )
 
 var (
+	errTrackingRestored        = errors.New("tracking was restored")
 	errTrackingNeedsStart      = errors.New("run 'focusd start' to resume tracking")
 	errRecoveryExitUnconfirmed = errors.New("Focusd daemon exit could not be confirmed. A restart was not attempted. If tracking stops, run 'focusd start'")
 )
@@ -56,6 +57,9 @@ func runShutdownClients(args []string) {
 	}
 	if err := control.prepare(args[3]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, errTrackingRestored) {
+			os.Exit(5)
+		}
 		if errors.Is(err, errTrackingNeedsStart) || errors.Is(err, errRecoveryExitUnconfirmed) {
 			os.Exit(3)
 		}
@@ -154,7 +158,10 @@ func (control shutdownControl) prepare(directory string) error {
 	// The installer will abort before modifying files. Wait for any pending
 	// shutdown before restoring the old daemon.
 	err := fmt.Errorf("installation cancelled during Focusd shutdown: %w", stopErr)
-	return errors.Join(err, control.restoreTracking(endpoint.ExePath))
+	if restoreErr := control.restoreTracking(endpoint.ExePath); restoreErr != nil {
+		return errors.Join(err, restoreErr)
+	}
+	return errors.Join(err, errTrackingRestored)
 }
 
 func (control shutdownControl) waitForExit(directory string, includeTerminals bool, timeout time.Duration) error {
@@ -189,18 +196,18 @@ func (control shutdownControl) restoreTracking(exePath string) error {
 	if err != nil {
 		return fmt.Errorf("could not restart Focusd: %w. %w", err, errTrackingNeedsStart)
 	}
-	if err := control.waitForReady(0, exePath); err != nil {
+	if _, err := control.waitForReady(exePath); err != nil {
 		return fmt.Errorf("restarted Focusd did not become ready: %w. %w", err, errTrackingNeedsStart)
 	}
 	return nil
 }
 
-func (control shutdownControl) waitForReady(pid uint32, exePath string) error {
+func (control shutdownControl) waitForReady(exePath string) (int, error) {
 	deadline := control.now().Add(10 * time.Second)
 	var lastErr error = os.ErrDeadlineExceeded
 	for control.now().Before(deadline) {
-		if err := control.probeReady(pid, exePath, deadline); err == nil {
-			return nil
+		if pid, err := control.probeReady(exePath, deadline); err == nil {
+			return pid, nil
 		} else {
 			lastErr = err
 		}
@@ -208,28 +215,28 @@ func (control shutdownControl) waitForReady(pid uint32, exePath string) error {
 			control.wait(min(remaining, 100*time.Millisecond))
 		}
 	}
-	return fmt.Errorf("no matching daemon reported authenticated readiness: %w", lastErr)
+	return 0, fmt.Errorf("no matching daemon reported authenticated readiness: %w", lastErr)
 }
 
-func (control shutdownControl) probeReady(pid uint32, exePath string, deadline time.Time) error {
+func (control shutdownControl) probeReady(exePath string, deadline time.Time) (int, error) {
 	endpoint, err := control.endpoint()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if endpoint.PID <= 0 || (pid != 0 && uint32(endpoint.PID) != pid) ||
+	if endpoint.PID <= 0 ||
 		!strings.EqualFold(filepath.Clean(endpoint.ExePath), filepath.Clean(exePath)) {
-		return fmt.Errorf("published endpoint does not identify a matching daemon")
+		return 0, fmt.Errorf("published endpoint does not identify a matching daemon")
 	}
 	remaining := deadline.Sub(control.now())
 	if remaining <= 0 {
-		return os.ErrDeadlineExceeded
+		return 0, os.ErrDeadlineExceeded
 	}
 	response, err := control.probe(coreapi.Request{Command: "status", Generation: endpoint.Generation}, remaining)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if control.now().After(deadline) {
-		return os.ErrDeadlineExceeded
+		return 0, os.ErrDeadlineExceeded
 	}
 	var status struct {
 		PID     int    `json:"pid"`
@@ -237,16 +244,16 @@ func (control shutdownControl) probeReady(pid uint32, exePath string, deadline t
 		Error   string `json:"error"`
 	}
 	if err := json.Unmarshal(response.Data, &status); err != nil {
-		return err
+		return 0, err
 	}
 	if !response.OK || response.Generation != endpoint.Generation || status.PID != endpoint.PID ||
 		!strings.EqualFold(filepath.Clean(status.ExePath), filepath.Clean(endpoint.ExePath)) {
-		return fmt.Errorf("status response does not match the published daemon")
+		return 0, fmt.Errorf("status response does not match the published daemon")
 	}
 	if status.Error != "" {
-		return errors.New(status.Error)
+		return 0, errors.New(status.Error)
 	}
-	return nil
+	return endpoint.PID, nil
 }
 
 func (control shutdownControl) request(endpoint coreapi.Endpoint, command string) (coreapi.Response, error) {

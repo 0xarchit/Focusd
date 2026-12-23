@@ -109,6 +109,16 @@ func (t *Tracker) startControlled() error {
 	defer coreapi.RemoveEndpoint(generation)
 	t.ipcDone = make(chan struct{})
 	go t.startIPCOnPort(listener)
+	updateNoticePending := system.HasUpdateTrackingNotice()
+	clearUpdateNotice := func() {
+		if updateNoticePending && c.status.Error == "" {
+			if err := system.ClearUpdateTrackingNotice(); err != nil {
+				log.Printf("WARN: could not clear update tracking notice: %v", err)
+			}
+			updateNoticePending = false
+		}
+	}
+	clearUpdateNotice()
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -167,6 +177,7 @@ func (t *Tracker) startControlled() error {
 			}
 			c.pruneClients()
 			c.refreshStatus()
+			clearUpdateNotice()
 		case <-pollTicker.C:
 			if c.busy || c.guarded {
 				continue

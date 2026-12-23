@@ -39,16 +39,14 @@ func startDaemonProcess() error {
 	if err != nil {
 		return fmt.Errorf("could not determine daemon state: %w", err)
 	}
-	if count >= 1 {
-		return fmt.Errorf("focusd process exists but authenticated control is unavailable; check its startup status")
-	}
-
-	pid, err := system.StartDaemon()
-	if err != nil {
-		return fmt.Errorf("failed to start background process: %w", err)
+	if count == 0 {
+		if _, err := system.StartDaemon(); err != nil {
+			return fmt.Errorf("failed to start background process: %w", err)
+		}
 	}
 	control := shutdownControl{endpoint: coreapi.ReadEndpoint, probe: coreapi.CallWithTimeout, now: time.Now, wait: time.Sleep}
-	if err := control.waitForReady(pid, filepath.Join(dir, system.DaemonProcessName)); err != nil {
+	pid, err := control.waitForReady(filepath.Join(dir, system.DaemonProcessName))
+	if err != nil {
 		return err
 	}
 
