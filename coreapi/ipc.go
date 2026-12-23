@@ -39,7 +39,22 @@ func SendIPCCmd(cmd string) bool {
 
 // Call authenticates to the current profile owner without a fixed-port fallback.
 func Call(request Request) (Response, error) {
-	timeout := ipcCallTimeout
+	return call(request, time.Time{})
+}
+
+// CallWithTimeout caps the combined dial and exchange by a single budget.
+func CallWithTimeout(request Request, timeout time.Duration) (Response, error) {
+	return call(request, time.Now().Add(timeout))
+}
+
+func call(request Request, deadline time.Time) (Response, error) {
+	phaseDeadline := func() time.Time {
+		phase := time.Now().Add(ipcCallTimeout)
+		if !deadline.IsZero() && deadline.Before(phase) {
+			return deadline
+		}
+		return phase
+	}
 	var response Response
 	endpoint, err := ReadEndpoint()
 	if err != nil {
@@ -72,7 +87,8 @@ func Call(request Request) (Response, error) {
 	if err := ValidateRequest(request); err != nil {
 		return response, err
 	}
-	conn, err := net.DialTimeout("tcp", endpoint.Address, timeout)
+	dial := net.Dialer{Deadline: phaseDeadline()}
+	conn, err := dial.Dial("tcp", endpoint.Address)
 	if err != nil {
 		// A failed dial alone says nothing about process liveness.
 		if stateErr := verifyEndpointProcess(endpoint); errors.Is(stateErr, ErrDaemonStopped) {
@@ -88,7 +104,7 @@ func Call(request Request) (Response, error) {
 	if err := verifyConnectedPeer(conn, endpoint); err != nil {
 		return response, fmt.Errorf("refusing to send the IPC token: %w", err)
 	}
-	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+	if err := conn.SetDeadline(phaseDeadline()); err != nil {
 		return response, err
 	}
 

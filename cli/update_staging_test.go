@@ -258,11 +258,12 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 		exitsAt         time.Duration
 		wantRestart     bool
 		wantUnconfirmed bool
+		wantLaunch      bool
 	}{
 		{name: "deferred stop outlives update timeout", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 4 * time.Second, wantRestart: true},
 		{name: "old daemon outlives recovery wait", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 2 * time.Minute, wantUnconfirmed: true},
-		{name: "persistence failed while stopping", stop: coreapi.Response{State: "failed", Error: "checkpoint failed"}, exitsAt: time.Second, wantRestart: true},
-		{name: "guarded stop", stop: coreapi.Response{State: "guarded", Error: "clock unavailable"}, exitsAt: time.Second, wantRestart: true},
+		{name: "persistence failed while stopping", stop: coreapi.Response{State: "failed", Error: "checkpoint failed"}, exitsAt: time.Second, wantLaunch: true},
+		{name: "guarded stop", stop: coreapi.Response{State: "guarded", Error: "clock unavailable"}, exitsAt: time.Second, wantLaunch: true},
 		{name: "lost stop reply before original exits", stopErr: &coreapi.IPCOutcomeError{Err: os.ErrDeadlineExceeded}, exitsAt: 8 * time.Second, wantRestart: true},
 		{name: "stop delivery unknown and daemon stays up", stopErr: &coreapi.IPCOutcomeError{Err: io.EOF}, exitsAt: 2 * time.Minute, wantUnconfirmed: true},
 		{name: "stop never sent", stopErr: coreapi.ErrDaemonStopped},
@@ -270,26 +271,32 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stubUpdateDownload(t)
-			originalEndpoint, originalRPC, originalCount := updateEndpoint, updateRPC, updateCount
+			originalEndpoint, originalRPC, originalCount, originalProbe := updateEndpoint, updateRPC, updateCount, updateProbe
 			originalNow, originalWait, originalStart := updateNow, updateWait, updateStartDaemon
 			originalStage := stageInstaller
 			t.Cleanup(func() {
-				updateEndpoint, updateRPC, updateCount = originalEndpoint, originalRPC, originalCount
+				updateEndpoint, updateRPC, updateCount, updateProbe = originalEndpoint, originalRPC, originalCount, originalProbe
 				updateNow, updateWait, updateStartDaemon = originalNow, originalWait, originalStart
 				stageInstaller = originalStage
 			})
 
 			dir := t.TempDir()
 			exe := filepath.Join(dir, "focusd_daemon.exe")
-			updateEndpoint = func() (coreapi.Endpoint, error) {
-				return coreapi.Endpoint{Generation: "generation", ExePath: exe}, nil
-			}
 			restarted := false
-			updateRPC = func(request coreapi.Request) (coreapi.Response, error) {
-				if restarted && request.Command == "status" {
-					data, _ := json.Marshal(map[string]any{"pid": 42, "exe_path": exe})
-					return coreapi.Response{OK: true, Data: data}, nil
+			updateEndpoint = func() (coreapi.Endpoint, error) {
+				if restarted {
+					return coreapi.Endpoint{Generation: "replacement", ExePath: exe, PID: 42}, nil
 				}
+				return coreapi.Endpoint{Generation: "generation", ExePath: exe, PID: 41}, nil
+			}
+			updateProbe = func(request coreapi.Request, _ time.Duration) (coreapi.Response, error) {
+				if !restarted || request.Command != "status" || request.Generation != "replacement" {
+					t.Fatalf("unexpected recovery probe: %+v", request)
+				}
+				data, _ := json.Marshal(map[string]any{"pid": 42, "exe_path": exe})
+				return coreapi.Response{OK: true, Generation: request.Generation, Data: data}, nil
+			}
+			updateRPC = func(request coreapi.Request) (coreapi.Response, error) {
 				switch request.Command {
 				case "shutdown-clients", "status":
 					return coreapi.Response{OK: true, Data: json.RawMessage("{\"active_clients\":0}")}, nil
@@ -310,7 +317,7 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 			updateNow = func() time.Time { return time.Unix(0, 0).Add(elapsed) }
 			updateWait = func(d time.Duration) { elapsed += d }
 			updateCount = func(_ string, gotDir string) (int, error) {
-				if gotDir != dir || !(tc.wantRestart || tc.wantUnconfirmed) {
+				if gotDir != dir || !(tc.wantRestart || tc.wantUnconfirmed || tc.wantLaunch) {
 					t.Fatalf("unexpected restart directory check: %s", gotDir)
 				}
 				if elapsed < tc.exitsAt {
@@ -331,7 +338,7 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 				return 42, nil
 			}
 			err := performUpdate("3.1.1")
-			if err == nil || errors.Is(err, errRecoveryExitUnconfirmed) != tc.wantUnconfirmed || errors.Is(err, errTrackingNeedsStart) {
+			if (err == nil) != tc.wantLaunch || errors.Is(err, errRecoveryExitUnconfirmed) != tc.wantUnconfirmed || errors.Is(err, errTrackingNeedsStart) {
 				t.Fatalf("update error = %v; expected unconfirmed exit = %v", err, tc.wantUnconfirmed)
 			}
 			if tc.wantUnconfirmed && (elapsed < time.Minute || strings.Contains(err.Error(), "daemon restart failed")) {
@@ -340,6 +347,9 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 			want := []string{"close"}
 			if tc.wantRestart {
 				want = []string{"restart", "close"}
+			}
+			if tc.wantLaunch {
+				want = []string{"launch", "close"}
 			}
 			if !reflect.DeepEqual(events, want) {
 				t.Fatalf("events = %v; want %v", events, want)

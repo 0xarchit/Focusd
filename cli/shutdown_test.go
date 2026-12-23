@@ -20,7 +20,7 @@ func fakeShutdown(t *testing.T) (shutdownControl, *[]string, *int, *int) {
 	clock := time.Unix(0, 0)
 	control := shutdownControl{
 		endpoint: func() (coreapi.Endpoint, error) {
-			return coreapi.Endpoint{Generation: "daemon-1", ExePath: `C:\Focusd\focusd_daemon.exe`}, nil
+			return coreapi.Endpoint{Generation: "daemon-1", PID: 42, ExePath: `C:\Focusd\focusd_daemon.exe`}, nil
 		},
 		call: func(request coreapi.Request) (coreapi.Response, error) {
 			if request.Generation != "daemon-1" {
@@ -211,13 +211,15 @@ func TestInstallerAbortRestoresDaemonAfterStop(t *testing.T) {
 			control, _, _, _ := fakeShutdown(t)
 			call, count := control.call, control.count
 			var stopRequested, restarted bool
+			var warning error
+			control.stopWarn = func(err error) { warning = err }
 			started := control.now()
+			control.probe = func(_ coreapi.Request, _ time.Duration) (coreapi.Response, error) {
+				endpoint, _ := control.endpoint()
+				data, _ := json.Marshal(map[string]any{"pid": 42, "exe_path": endpoint.ExePath})
+				return coreapi.Response{OK: true, Generation: endpoint.Generation, Data: data}, nil
+			}
 			control.call = func(request coreapi.Request) (coreapi.Response, error) {
-				if request.Command == "status" && restarted {
-					endpoint, _ := control.endpoint()
-					data, _ := json.Marshal(map[string]any{"pid": 42, "exe_path": endpoint.ExePath})
-					return coreapi.Response{OK: true, Data: data}, nil
-				}
 				response, err := call(request)
 				if request.Command != "stop" {
 					return response, err
@@ -252,44 +254,66 @@ func TestInstallerAbortRestoresDaemonAfterStop(t *testing.T) {
 				return 42, nil
 			}
 			err = control.prepare(`C:\Focusd`)
-			if err == nil || errors.Is(err, errTrackingNeedsStart) || !restarted {
+			canContinue := tc.state == "guarded" || tc.state == "failed"
+			if canContinue {
+				if err != nil || restarted || warning == nil || control.now().Sub(started) < tc.exitsAt {
+					t.Fatalf("installer did not wait for accepted shutdown: err=%v, restarted=%v", err, restarted)
+				}
+			} else if err == nil || errors.Is(err, errTrackingNeedsStart) || !restarted {
 				t.Fatalf("installer preparation result = %v, restarted = %v", err, restarted)
 			}
 		})
 	}
 }
 
-func TestRestoreTrackingRequiresReadinessFromStartedDaemon(t *testing.T) {
+func TestRestoreTrackingRequiresHealthyDaemonInExpectedLocation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		pid    int
 		health string
+		path   string
+		ready  bool
 		err    error
 	}{
 		{name: "no authenticated status", err: os.ErrNotExist},
-		{name: "another daemon answers", pid: 73},
+		{name: "concurrent daemon in expected location", pid: 73, ready: true},
+		{name: "daemon at another location", pid: 73, path: `C:\Other\focusd_daemon.exe`},
 		{name: "started daemon reports a tracking error", pid: 42, health: "database unavailable"},
-		{name: "started daemon is ready", pid: 42},
+		{name: "started daemon is ready", pid: 42, ready: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			control, _, _, daemons := fakeShutdown(t)
 			*daemons = 0
 			endpoint, _ := control.endpoint()
+			control.endpoint = func() (coreapi.Endpoint, error) {
+				published := endpoint
+				if tc.pid > 0 {
+					published.PID = tc.pid
+				}
+				return published, nil
+			}
 			control.start = func(string) (uint32, error) { return 42, nil }
 			probes := 0
-			control.call = func(request coreapi.Request) (coreapi.Response, error) {
+			control.probe = func(request coreapi.Request, timeout time.Duration) (coreapi.Response, error) {
+				if timeout <= 0 || timeout > 10*time.Second {
+					t.Fatalf("invalid probe timeout: %v", timeout)
+				}
 				probes++
-				if request.Command != "status" {
+				if request.Command != "status" || request.Generation != endpoint.Generation {
 					t.Fatalf("unexpected readiness RPC: %+v", request)
 				}
 				if probes == 1 {
 					return coreapi.Response{}, os.ErrNotExist
 				}
-				data, _ := json.Marshal(map[string]any{"pid": tc.pid, "exe_path": endpoint.ExePath, "error": tc.health})
-				return coreapi.Response{OK: tc.err == nil, Data: data}, tc.err
+				path := tc.path
+				if path == "" {
+					path = endpoint.ExePath
+				}
+				data, _ := json.Marshal(map[string]any{"pid": tc.pid, "exe_path": path, "error": tc.health})
+				return coreapi.Response{OK: tc.err == nil, Generation: endpoint.Generation, Data: data}, tc.err
 			}
 			err := control.restoreTracking(endpoint.ExePath)
-			wantReady := tc.err == nil && tc.pid == 42 && tc.health == ""
+			wantReady := tc.ready
 			if wantReady && err != nil {
 				t.Fatal(err)
 			}
@@ -300,5 +324,22 @@ func TestRestoreTrackingRequiresReadinessFromStartedDaemon(t *testing.T) {
 				t.Fatal("recovery did not retry when the endpoint initially was unavailable")
 			}
 		})
+	}
+}
+
+func TestRecoveryReadinessUsesRemainingBudget(t *testing.T) {
+	control, _, _, _ := fakeShutdown(t)
+	start := control.now()
+	var budgets []time.Duration
+	control.probe = func(_ coreapi.Request, budget time.Duration) (coreapi.Response, error) {
+		budgets = append(budgets, budget)
+		control.wait(min(budget, 9*time.Second+750*time.Millisecond))
+		return coreapi.Response{}, os.ErrDeadlineExceeded
+	}
+	if err := control.waitForReady(0, `C:\Focusd\focusd_daemon.exe`); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("readiness should time out: %v", err)
+	}
+	if elapsed := control.now().Sub(start); elapsed != 10*time.Second || !reflect.DeepEqual(budgets, []time.Duration{10 * time.Second, 150 * time.Millisecond}) {
+		t.Fatalf("elapsed=%s, probe budgets=%v", elapsed, budgets)
 	}
 }

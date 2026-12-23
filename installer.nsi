@@ -120,6 +120,7 @@ FunctionEnd
   IfErrors shutdown_failed
   StrCmp $0 "0" shutdown_ready
   StrCmp $0 "3" tracking_restart_needed
+  StrCmp $0 "4" shutdown_with_warning
   shutdown_failed:
     DetailPrint "Focusd could not shut down safely. Close all Focusd terminals and stop the daemon manually, then retry. Older versions must be stopped manually."
     IfSilent +2
@@ -132,6 +133,10 @@ FunctionEnd
       MessageBox MB_OK|MB_ICONEXCLAMATION "Focusd did not make installation changes. If tracking stops, run focusd start after the old daemon exits."
     SetErrorLevel 2
     Abort
+  shutdown_with_warning:
+    DetailPrint "Focusd shut down with a tracking warning. Some recent activity may be missing."
+    IfSilent +2
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Focusd shut down with a tracking warning. Some recent activity may be missing."
   shutdown_ready:
 !macroend
 

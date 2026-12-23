@@ -47,7 +47,7 @@ func startDaemonProcess() error {
 	if err != nil {
 		return fmt.Errorf("failed to start background process: %w", err)
 	}
-	control := shutdownControl{call: coreapi.Call, now: time.Now, wait: time.Sleep}
+	control := shutdownControl{endpoint: coreapi.ReadEndpoint, probe: coreapi.CallWithTimeout, now: time.Now, wait: time.Sleep}
 	if err := control.waitForReady(pid, filepath.Join(dir, system.DaemonProcessName)); err != nil {
 		return err
 	}

@@ -291,6 +291,7 @@ var (
 	}
 	prepareForUpdate  = prepareUpdateProcesses
 	updateRPC         = coreapi.Call
+	updateProbe       = coreapi.CallWithTimeout
 	updateEndpoint    = coreapi.ReadEndpoint
 	updateCount       = system.CountInstancesInDirChecked
 	updateStartDaemon = system.StartUpdateDaemon
@@ -396,12 +397,14 @@ func prepareUpdateProcesses() (func() error, error) {
 
 	// A stop can outlive preparation even if the IPC reply was lost.
 	// If installation aborts, wait for shutdown before restoring tracking.
-	control := shutdownControl{call: updateRPC, count: updateCount, now: updateNow, wait: updateWait, start: updateStartDaemon}
+	control := shutdownControl{endpoint: updateEndpoint, probe: updateProbe, count: updateCount, now: updateNow, wait: updateWait, start: updateStartDaemon}
 	restart := func() error { return control.restoreTracking(endpoint.ExePath) }
-	if stopErr != nil {
+	if !coreapi.StopAccepted(stopErr) {
 		return restart, fmt.Errorf("stop daemon before update: %w", stopErr)
 	}
-	if warning := stop.TrackingWarning(); warning != "" {
+	if stopErr != nil {
+		ui.PrintWarn(fmt.Sprintf("Focusd accepted shutdown with a tracking warning: %v", stopErr))
+	} else if warning := stop.TrackingWarning(); warning != "" {
 		ui.PrintWarn(warning)
 	}
 	if err := control.waitForExit(filepath.Dir(endpoint.ExePath), false, 3*time.Second); err != nil {

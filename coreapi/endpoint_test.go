@@ -570,6 +570,45 @@ func TestCallTimeoutIsRetryableAgainstSlowServer(t *testing.T) {
 	}
 }
 
+func TestCallWithTimeoutBoundsAnUnansweredExchange(t *testing.T) {
+	setupTempAppData(t)
+	if _, err := EnsureIPCToken(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	endpoint := testEndpoint(t)
+	endpoint.Address = listener.Addr().String()
+	if err := PublishEndpoint(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	trustEndpointProcess(t, endpoint)
+
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := ReadRequest(conn); err == nil {
+			<-release
+		}
+	}()
+
+	start := time.Now()
+	_, err = CallWithTimeout(Request{Command: "status"}, 200*time.Millisecond)
+	var outcome *IPCOutcomeError
+	var timeout net.Error
+	if !errors.As(err, &outcome) || !errors.As(err, &timeout) || !timeout.Timeout() || time.Since(start) >= 3*time.Second {
+		t.Fatalf("short budget did not bound the IPC exchange: %v after %s", err, time.Since(start))
+	}
+}
+
 // TestRemoveEndpointKeepsReplacement pins the removal race: a replacement
 // endpoint written between the generation check and the delete must survive.
 // The hook runs under the endpoint lock, simulating a writer that ignores it.
