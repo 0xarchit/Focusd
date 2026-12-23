@@ -185,8 +185,8 @@ func TestInstallerShutdownDaemonExitTimeout(t *testing.T) {
 		*daemons = 1
 		return response, err
 	}
-	if err := control.prepare(`C:\Focusd`); !errors.Is(err, errTrackingNeedsStart) {
-		t.Fatalf("daemon timeout should explain how to resume tracking: %v", err)
+	if err := control.prepare(`C:\Focusd`); !errors.Is(err, errRecoveryExitUnconfirmed) || errors.Is(err, errTrackingNeedsStart) {
+		t.Fatalf("daemon timeout should report the unconfirmed exit: %v", err)
 	}
 }
 

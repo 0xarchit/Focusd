@@ -333,19 +333,18 @@ func performUpdate(version string) error {
 	if err != nil {
 		if restart != nil {
 			if restartErr := restart(); restartErr != nil {
-				return fmt.Errorf("update preparation failed: %v; daemon restart failed: %w", err, restartErr)
+				return errors.Join(err, restartErr)
 			}
 		}
 		return err
 	}
 	ui.PrintStatus("Installing...", "", false)
 	if err := stage.Launch(); err != nil {
+		launchErr := fmt.Errorf("failed to start installer: %w", err)
 		if restart != nil {
-			if restartErr := restart(); restartErr != nil {
-				return fmt.Errorf("installer launch failed: %v; daemon restart failed: %w", err, restartErr)
-			}
+			return errors.Join(launchErr, restart())
 		}
-		return fmt.Errorf("failed to start installer: %w", err)
+		return launchErr
 	}
 
 	ui.PrintOK("Installer started silently. focusd will now close to complete the update.")

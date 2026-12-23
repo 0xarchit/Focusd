@@ -149,3 +149,60 @@ func TestStartupRecoversTrustedHeartbeatAfterClockMovesBackward(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupAfterForwardClockChangeUsesObservedHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		step time.Duration
+	}{
+		{name: "healthy heartbeat newer than persisted clock"},
+		{name: "forward step before heartbeat write", step: 5 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testController(t)
+			start := time.Date(2026, 10, 18, 10, 0, 0, 0, time.Local)
+			persisted := start.Add(10 * time.Minute)
+			accepted := persisted.Add(10 * time.Second)
+			if _, err := c.guard.Observe(testClockSample(persisted.UTC(), 600, "boot-a"), true); err != nil {
+				t.Fatal(err)
+			}
+			c.readClockSample = func() (system.ClockSample, error) {
+				return testClockSample(accepted.UTC(), 610, "boot-a"), nil
+			}
+			c.observe(false)
+			c.tracker.currentSession = &activeSession{
+				SessionID: "tracked", AppName: "Editor", ExeName: "editor.exe",
+				StartTime: start, Date: dateStr(start), SiteKnown: true,
+			}
+			c.tracker.now = func() time.Time { return accepted.Add(tc.step) }
+			if err := c.tracker.forcePersistActiveSession(); err != nil {
+				t.Fatal(err)
+			}
+			heartbeat, err := storage.GetActiveSession()
+			if err != nil || heartbeat == nil || !heartbeat.LastSeen.Equal(accepted) {
+				t.Errorf("saved heartbeat = %+v, err=%v; want %s", heartbeat, err, accepted)
+			}
+			state, err := storage.GetClockState()
+			if err != nil || state.Accepted == nil || !state.Accepted.WallUTC.Equal(persisted) {
+				t.Fatalf("expected the disk clock checkpoint to lag the heartbeat: %+v, %v", state, err)
+			}
+
+			guard, err := NewClockGuard()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.guard = guard
+			c.needsRecovery = true
+			restart := accepted.Add(6 * time.Hour)
+			c.tracker = &Tracker{controller: c, now: func() time.Time { return restart }}
+			c.readClockSample = func() (system.ClockSample, error) {
+				return testClockSample(restart.UTC(), 20, "boot-b"), nil
+			}
+			c.observe(true)
+			sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
+			if err != nil || len(sessions) != 1 || !sessions[0].EndTime.Equal(accepted) || sessions[0].DurationSecs != 610 {
+				t.Fatalf("recovered = %+v, err=%v; want 610s ending at %s", sessions, err, accepted)
+			}
+		})
+	}
+}

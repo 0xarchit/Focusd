@@ -18,7 +18,10 @@ const (
 	installerShutdownTimeout = 10 * time.Second
 )
 
-var errTrackingNeedsStart = errors.New("wait for any pending shutdown to finish, then run 'focusd start' to resume tracking")
+var (
+	errTrackingNeedsStart      = errors.New("run 'focusd start' to resume tracking")
+	errRecoveryExitUnconfirmed = errors.New("Focusd daemon exit could not be confirmed. A restart was not attempted. If tracking stops, run 'focusd start'")
+)
 
 type shutdownControl struct {
 	endpoint func() (coreapi.Endpoint, error)
@@ -45,7 +48,7 @@ func runShutdownClients(args []string) {
 	}
 	if err := control.prepare(args[3]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		if errors.Is(err, errTrackingNeedsStart) {
+		if errors.Is(err, errTrackingNeedsStart) || errors.Is(err, errRecoveryExitUnconfirmed) {
 			os.Exit(3)
 		}
 		os.Exit(1)
@@ -165,14 +168,14 @@ func (control shutdownControl) waitForExit(directory string, includeTerminals bo
 
 func (control shutdownControl) restoreTracking(exePath string) error {
 	if err := control.waitForExit(filepath.Dir(exePath), false, time.Minute); err != nil {
-		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
+		return fmt.Errorf("%w (%w)", errRecoveryExitUnconfirmed, err)
 	}
 	pid, err := control.start(exePath)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
+		return fmt.Errorf("could not restart Focusd: %w. %w", err, errTrackingNeedsStart)
 	}
 	if err := control.waitForReady(pid, exePath); err != nil {
-		return fmt.Errorf("%w: %w", errTrackingNeedsStart, err)
+		return fmt.Errorf("restarted Focusd did not become ready: %w. %w", err, errTrackingNeedsStart)
 	}
 	return nil
 }

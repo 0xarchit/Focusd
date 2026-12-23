@@ -289,9 +289,15 @@ func (t *Tracker) writeActiveSession(force bool) error {
 	var record *storage.ActiveSessionRecord
 	if t.currentSession != nil {
 		lastSeen := now
+		if t.controller != nil && t.controller.guard != nil {
+			if accepted := t.controller.guard.State().Accepted; accepted != nil {
+				// A wall-clock reading taken after Observe can already have
+				// stepped. Persist the accepted observation as the heartbeat.
+				lastSeen = accepted.WallUTC
+			}
+		}
 		if lastSeen.Before(t.currentSession.StartTime) {
-			// A backward clock step must not persist a heartbeat storage
-			// rejects, or every later checkpoint fails with it.
+			// A newly started session can postdate the accepted observation.
 			lastSeen = t.currentSession.StartTime
 		}
 		record = &storage.ActiveSessionRecord{

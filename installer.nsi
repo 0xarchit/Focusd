@@ -127,9 +127,9 @@ FunctionEnd
     SetErrorLevel 2
     Abort
   tracking_restart_needed:
-    DetailPrint "Focusd did not make installation changes. After the old daemon exits, run focusd start to resume tracking."
+    DetailPrint "Focusd did not make installation changes. If tracking stops, run focusd start after the old daemon exits."
     IfSilent +2
-      MessageBox MB_OK|MB_ICONEXCLAMATION "Focusd did not make installation changes. After the old daemon exits, run focusd start to resume tracking."
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Focusd did not make installation changes. If tracking stops, run focusd start after the old daemon exits."
     SetErrorLevel 2
     Abort
   shutdown_ready:

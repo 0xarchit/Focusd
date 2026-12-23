@@ -252,19 +252,19 @@ func TestUpdateWithStaleEndpointDoesNotAbort(t *testing.T) {
 
 func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		stop        coreapi.Response
-		stopErr     error
-		exitsAt     time.Duration
-		wantRestart bool
-		wantManual  bool
+		name            string
+		stop            coreapi.Response
+		stopErr         error
+		exitsAt         time.Duration
+		wantRestart     bool
+		wantUnconfirmed bool
 	}{
 		{name: "deferred stop outlives update timeout", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 4 * time.Second, wantRestart: true},
-		{name: "old daemon outlives recovery wait", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 2 * time.Minute, wantManual: true},
+		{name: "old daemon outlives recovery wait", stop: coreapi.Response{OK: true, State: "deferred"}, exitsAt: 2 * time.Minute, wantUnconfirmed: true},
 		{name: "persistence failed while stopping", stop: coreapi.Response{State: "failed", Error: "checkpoint failed"}, exitsAt: time.Second, wantRestart: true},
 		{name: "guarded stop", stop: coreapi.Response{State: "guarded", Error: "clock unavailable"}, exitsAt: time.Second, wantRestart: true},
 		{name: "lost stop reply before original exits", stopErr: &coreapi.IPCOutcomeError{Err: os.ErrDeadlineExceeded}, exitsAt: 8 * time.Second, wantRestart: true},
-		{name: "stop delivery unknown and daemon stays up", stopErr: &coreapi.IPCOutcomeError{Err: io.EOF}, exitsAt: 2 * time.Minute, wantManual: true},
+		{name: "stop delivery unknown and daemon stays up", stopErr: &coreapi.IPCOutcomeError{Err: io.EOF}, exitsAt: 2 * time.Minute, wantUnconfirmed: true},
 		{name: "stop never sent", stopErr: coreapi.ErrDaemonStopped},
 		{name: "stop refused", stop: coreapi.Response{State: "busy", Error: "reset running"}},
 	} {
@@ -310,7 +310,7 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 			updateNow = func() time.Time { return time.Unix(0, 0).Add(elapsed) }
 			updateWait = func(d time.Duration) { elapsed += d }
 			updateCount = func(_ string, gotDir string) (int, error) {
-				if gotDir != dir || !(tc.wantRestart || tc.wantManual) {
+				if gotDir != dir || !(tc.wantRestart || tc.wantUnconfirmed) {
 					t.Fatalf("unexpected restart directory check: %s", gotDir)
 				}
 				if elapsed < tc.exitsAt {
@@ -330,8 +330,12 @@ func TestUpdateAbortedAfterStopRestoresTrackingAfterDaemonExit(t *testing.T) {
 				restarted = true
 				return 42, nil
 			}
-			if err := performUpdate("3.1.1"); err == nil || errors.Is(err, errTrackingNeedsStart) != tc.wantManual {
-				t.Fatalf("update error = %v; expected abort with manual recovery = %v", err, tc.wantManual)
+			err := performUpdate("3.1.1")
+			if err == nil || errors.Is(err, errRecoveryExitUnconfirmed) != tc.wantUnconfirmed || errors.Is(err, errTrackingNeedsStart) {
+				t.Fatalf("update error = %v; expected unconfirmed exit = %v", err, tc.wantUnconfirmed)
+			}
+			if tc.wantUnconfirmed && (elapsed < time.Minute || strings.Contains(err.Error(), "daemon restart failed")) {
+				t.Fatalf("update did not wait or misreported the outcome: elapsed=%v, err=%v", elapsed, err)
 			}
 			want := []string{"close"}
 			if tc.wantRestart {
