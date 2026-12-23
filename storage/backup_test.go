@@ -24,6 +24,19 @@ func writeBackupFixture(t *testing.T, path string, mod time.Time) {
 	}
 }
 
+func backupDatabaseFile() (string, error) {
+	path, err := GetDBPath()
+	if err != nil {
+		return "", err
+	}
+	lock, err := lockBackupPrune(path)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	return snapshotBeforeMigration(path)
+}
+
 func migrationBackups(dir string) []string {
 	matches, _ := filepath.Glob(filepath.Join(dir, "focusd", "focusd.db.*pre-v3"))
 	return matches

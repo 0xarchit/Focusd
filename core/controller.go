@@ -589,9 +589,10 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 			}
 		case response.Error != "":
 			response.State = "failed"
-		default:
-			response.OK = true
 		}
+		// OK acknowledges that shutdown was scheduled. Persistence warnings
+		// are separate so older updaters can still wait for exit and proceed.
+		response.OK = true
 		c.pendingStop = true
 	case "clock-resolve":
 		response.Error = "clock recovery is no longer required"

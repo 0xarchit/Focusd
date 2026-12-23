@@ -101,12 +101,12 @@ func offlineResetCmd(request coreapi.Request) tea.Cmd {
 }
 func (m *Model) handleRPCResult(msg daemonRPCMsg) tea.Cmd {
 	if msg.request.Command == "stop" {
-		warning := msg.response.TrackingWarning()
+		warning := msg.response.StopWarning(msg.err)
 		switch {
 		case !coreapi.StopAccepted(msg.err):
 			m.addToast("Daemon shutdown was not confirmed: "+msg.err.Error(), toastError)
-		case msg.err != nil:
-			m.addToast("Daemon is shutting down with a warning: "+msg.err.Error(), toastError)
+		case msg.err != nil || msg.response.State == "guarded" || msg.response.State == "failed":
+			m.addToast("Daemon is shutting down with a warning: "+warning, toastError)
 		case warning != "":
 			m.addToast("Daemon shutdown requested. "+warning, toastInfo)
 		case msg.response.State == "deferred":

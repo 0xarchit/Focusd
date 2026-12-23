@@ -15,6 +15,8 @@ import (
 
 	"focusd/storage"
 	"focusd/system"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestCSVLiteralTextNeutralizesFormulaPrefixes(t *testing.T) {
@@ -220,5 +222,75 @@ func TestExportUsageFallsBackFromRelocatedDownloadsJunction(t *testing.T) {
 	entries, err := os.ReadDir(target)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("export wrote through the junction: %v, %v", entries, err)
+	}
+}
+
+func TestExportUsageFallsBackWhenRelocatedReportIsLocked(t *testing.T) {
+	setupPomodoroEnv(t)
+	profile, relocated := t.TempDir(), t.TempDir()
+	t.Setenv("USERPROFILE", profile)
+	originalDownloads := downloadsDir
+	t.Cleanup(func() { downloadsDir = originalDownloads })
+	downloadsDir = func() (string, error) { return relocated, nil }
+
+	report := filepath.Join(relocated, "focusd_export.csv")
+	if err := os.WriteFile(report, []byte("previous report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ptr, err := windows.UTF16PtrFromString(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(ptr, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+
+	got, err := ExportUsage(ExportOptions{Format: ExportCSV})
+	want := filepath.Join(profile, "Downloads", filepath.Base(report))
+	if err != nil || got != want {
+		t.Fatalf("export = %q, %v; want %q", got, err, want)
+	}
+	if content, err := os.ReadFile(want); err != nil || !bytes.HasPrefix(content, []byte("Date,App Name,")) {
+		t.Fatalf("fallback report contents = %q, %v", content, err)
+	}
+	if content, err := os.ReadFile(report); err != nil || string(content) != "previous report" {
+		t.Fatalf("locked report contents = %q, %v", content, err)
+	}
+	if _, err := ExportUsage(ExportOptions{Format: ExportCSV, Destination: report}); !errors.Is(err, system.ErrPrivateFileDestination) {
+		t.Fatalf("explicit locked report error = %v", err)
+	}
+}
+
+func TestExportUsageFallsBackFromMappedDownloadsDrive(t *testing.T) {
+	setupPomodoroEnv(t)
+	profile := t.TempDir()
+	t.Setenv("USERPROFILE", profile)
+	mappedDrive := "Z:"
+	if strings.EqualFold(filepath.VolumeName(profile), mappedDrive) {
+		mappedDrive = "Y:"
+	}
+	mappedDownloads := filepath.Join(mappedDrive+`\`, "Focusd Test Downloads")
+	originalDownloads, originalDriveType := downloadsDir, exportDriveType
+	t.Cleanup(func() { downloadsDir, exportDriveType = originalDownloads, originalDriveType })
+	downloadsDir = func() (string, error) { return mappedDownloads, nil }
+	var mappedChecks int
+	exportDriveType = func(root *uint16) uint32 {
+		if strings.EqualFold(windows.UTF16PtrToString(root), mappedDrive+`\`) {
+			mappedChecks++
+			return windows.DRIVE_REMOTE
+		}
+		return originalDriveType(root)
+	}
+
+	got, err := ExportUsage(ExportOptions{Format: ExportJSON})
+	want := filepath.Join(profile, "Downloads", "focusd_export.json")
+	if err != nil || got != want || mappedChecks != 1 {
+		t.Fatalf("export = %q, %v; want %q after one mapped drive check, got %d", got, err, want, mappedChecks)
+	}
+	explicit := filepath.Join(mappedDownloads, "report.json")
+	if _, err := ExportUsage(ExportOptions{Format: ExportJSON, Destination: explicit}); !errors.Is(err, system.ErrPrivateFileDestination) {
+		t.Fatalf("explicit mapped report error = %v", err)
 	}
 }

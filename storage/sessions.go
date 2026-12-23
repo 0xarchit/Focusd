@@ -496,44 +496,57 @@ func ClearActiveSession() error {
 	return err
 }
 
-// RecoverActiveSession returns the interval left behind by a crashed daemon,
-// bounded by now. A wall-clock step can leave last_seen ahead of the current
-// clock, or the start after it, and billing that would record time that never
-// elapsed. The returned interval's duration always matches its boundaries.
+// RecoverActiveSession returns the billable interval left behind by a crashed
+// daemon, bounded by now. An interval that starts after the recovery bound is
+// archived and removed from active tracking so it cannot be billed on a later
+// startup. Valid intervals stay active until the tracker commits recovery.
 func RecoverActiveSession(now time.Time) (*Session, error) {
-	s, err := GetActiveSession()
-	if err != nil || s == nil {
-		return nil, err
-	}
-	end := s.LastSeen
-	if now.Before(end) {
-		end = now
-	}
-	if !end.After(s.StartTime) {
-		// Includes a start in the future after a backward step: nothing to bill.
-		return nil, nil
-	}
-	duration := int(end.Unix() - s.StartTime.Unix())
-	if duration < 1 {
-		return nil, nil
-	}
-
-	return &Session{
-		SessionID:    s.SessionID,
-		SliceID:      s.SliceID,
-		SiteName:     s.SiteName,
-		SiteKnown:    s.SiteKnown,
-		Generation:   s.Generation,
-		AppName:      s.AppName,
-		ExeName:      s.ExeName,
-		ExePath:      s.ExePath,
-		AppID:        s.AppID,
-		WindowTitle:  s.WindowTitle,
-		StartTime:    s.StartTime,
-		EndTime:      end,
-		DurationSecs: duration,
-		Date:         s.Date,
-	}, nil
+	var recovered *Session
+	err := withBusyRetry(func() error {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		active, err := getActiveSession(tx)
+		if err != nil || active == nil {
+			return err
+		}
+		session := Session{
+			SessionID:   active.SessionID,
+			SliceID:     active.SliceID,
+			SiteName:    active.SiteName,
+			SiteKnown:   active.SiteKnown,
+			Generation:  active.Generation,
+			AppName:     active.AppName,
+			ExeName:     active.ExeName,
+			ExePath:     active.ExePath,
+			AppID:       active.AppID,
+			WindowTitle: active.WindowTitle,
+			StartTime:   active.StartTime,
+			EndTime:     active.LastSeen,
+			Date:        active.Date,
+		}
+		if active.StartTime.After(now) {
+			rejection := &InvalidSessionError{Slice: session, Reason: "active session starts after the clock recovery bound " + now.UTC().Format(time.RFC3339Nano)}
+			if err := archiveRejectedInterval(tx, rejection); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM active_session WHERE id = 1`); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		if now.Before(session.EndTime) {
+			session.EndTime = now
+		}
+		session.DurationSecs = int(session.EndTime.Unix() - session.StartTime.Unix())
+		if session.DurationSecs > 0 {
+			recovered = &session
+		}
+		return nil
+	})
+	return recovered, err
 }
 
 // normalizeExeName duplicates system.normalizeExe so storage does not import

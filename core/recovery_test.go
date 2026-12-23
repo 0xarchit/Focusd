@@ -56,6 +56,16 @@ func TestRecoverOrphanedSessionSkipsFutureStart(t *testing.T) {
 		t.Fatalf("recoverOrphanedSession: %v", err)
 	}
 
+	if active, err := storage.GetActiveSession(); err != nil || active != nil {
+		t.Fatalf("future interval remained active: %+v, %v", active, err)
+	}
+	now = now.Add(20 * time.Minute)
+	if err := tracker.recoverOrphanedSession(); err != nil {
+		t.Fatalf("recover after the clock advances: %v", err)
+	}
+	if count, err := storage.RejectedIntervalCount(); err != nil || count != 1 {
+		t.Fatalf("archived intervals = %d, %v; want one", count, err)
+	}
 	sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
 	if err != nil {
 		t.Fatalf("GetSessionsPaginated: %v", err)

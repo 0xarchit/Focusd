@@ -41,6 +41,27 @@ func invalidSession(s *Session, reason string) error {
 // SaveRejectedInterval preserves an interval that cannot be counted. Like
 // ordinary checkpoints, it must belong to the current tracking generation.
 func SaveRejectedInterval(rejection *InvalidSessionError) error {
+	return withBusyRetry(func() error {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := archiveRejectedInterval(tx, rejection); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func archiveRejectedInterval(tx *sql.Tx, rejection *InvalidSessionError) error {
+	generation, err := dataGeneration(tx)
+	if err != nil {
+		return err
+	}
+	if rejection.Slice.Generation != generation {
+		return ErrStaleGeneration
+	}
 	payload, err := json.Marshal(rejection)
 	if err != nil {
 		return err
@@ -50,25 +71,7 @@ func SaveRejectedInterval(rejection *InvalidSessionError) error {
 		return err
 	}
 	day := rejection.Slice.StartTime.Local().Format(time.DateOnly)
-	key := "rejected_interval:" + day + ":" + id
-	return withBusyRetry(func() error {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		generation, err := dataGeneration(tx)
-		if err != nil {
-			return err
-		}
-		if rejection.Slice.Generation != generation {
-			return ErrStaleGeneration
-		}
-		if err := setConfigTx(tx, key, string(payload)); err != nil {
-			return err
-		}
-		return tx.Commit()
-	})
+	return setConfigTx(tx, "rejected_interval:"+day+":"+id, string(payload))
 }
 
 // RejectedIntervalCount reports archived intervals still retained locally.

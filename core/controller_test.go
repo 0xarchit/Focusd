@@ -304,26 +304,38 @@ func TestSubmittedStopRepliesBeforeCancellation(t *testing.T) {
 }
 
 func TestAuthenticatedStopWritesSocketAcknowledgement(t *testing.T) {
-	c := testController(t)
-	server, client := net.Pipe()
-	defer client.Close()
-	done := make(chan struct{})
-	go func() { c.tracker.handleIPCConnection(server); close(done) }()
-	go func() { queued := <-c.requests; c.processRequest(queued) }()
-	request := controllerCommand("stop")
-	encoded, _ := json.Marshal(request)
-	if _, err := client.Write(append(encoded, '\n')); err != nil {
-		t.Fatal(err)
+	for _, failCheckpoint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkpoint failure=%t", failCheckpoint), func(t *testing.T) {
+			c := testController(t)
+			if failCheckpoint {
+				c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error {
+					return errors.New("disk full")
+				}
+			}
+			server, client := net.Pipe()
+			defer client.Close()
+			done := make(chan struct{})
+			go func() { c.tracker.handleIPCConnection(server); close(done) }()
+			go func() { queued := <-c.requests; c.processRequest(queued) }()
+			request := controllerCommand("stop")
+			encoded, _ := json.Marshal(request)
+			if _, err := client.Write(append(encoded, '\n')); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(client).ReadBytes('\n')
+			if err != nil {
+				t.Fatalf("stop socket closed before ACK: %v", err)
+			}
+			var response coreapi.Response
+			if err = json.Unmarshal(line, &response); err != nil || !response.OK || response.RequestID != request.RequestID {
+				t.Fatalf("stop socket acknowledgement invalid: %s", line)
+			}
+			if warning := response.StopWarning(nil); strings.Contains(warning, "disk full") != failCheckpoint {
+				t.Fatalf("stop socket warning = %q", warning)
+			}
+			<-done
+		})
 	}
-	line, err := bufio.NewReader(client).ReadBytes('\n')
-	if err != nil {
-		t.Fatalf("stop socket closed before ACK: %v", err)
-	}
-	var response coreapi.Response
-	if err = json.Unmarshal(line, &response); err != nil || !response.OK || response.RequestID != request.RequestID {
-		t.Fatalf("stop socket acknowledgement invalid: %s", line)
-	}
-	<-done
 }
 
 // TestFlushDoesNotAcknowledgeFailedPersistence pins L38: the flush receipt must
@@ -376,24 +388,24 @@ func TestStopReportsFailedFlushButStillStops(t *testing.T) {
 
 	response := c.handle(controllerCommand("stop"))
 
-	if response.OK || response.State != "failed" || !strings.Contains(response.Error, "save tracked activity: disk full") {
-		t.Fatalf("stop acknowledged a failed write: %+v", response)
+	if !response.OK || response.State != "failed" || !strings.Contains(response.StopWarning(nil), "save tracked activity: disk full") {
+		t.Fatalf("stop did not acknowledge shutdown with a persistence warning: %+v", response)
 	}
 	if !c.pendingStop {
 		t.Fatal("a failed flush left the daemon running; the user asked it to stop")
 	}
 }
 
-// TestFlushAndStopReportGuardedClock pins that a skipped flush is reported as
-// guarded rather than as success.
+// TestFlushAndStopReportGuardedClock distinguishes a refused flush from an
+// acknowledged stop when the clock is unverified.
 func TestFlushAndStopReportGuardedClock(t *testing.T) {
 	c := testController(t)
 	c.readClockSample = func() (system.ClockSample, error) { return system.ClockSample{}, fmt.Errorf("sample unavailable") }
 
 	for _, command := range []string{"flush", "stop"} {
 		response := c.handle(controllerCommand(command))
-		if response.OK || response.State != "guarded" || response.Error == "" {
-			t.Fatalf("%s with an unverified clock = %+v; want a guarded failure", command, response)
+		if response.OK != (command == "stop") || response.State != "guarded" || response.Error == "" {
+			t.Fatalf("%s with an unverified clock = %+v", command, response)
 		}
 	}
 }

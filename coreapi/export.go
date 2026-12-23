@@ -50,13 +50,13 @@ func ExportUsage(options ExportOptions) (string, error) {
 	write := func(w io.Writer) error {
 		return writeUsage(w, options.Format, stats)
 	}
-	err = system.WritePrivateFileAtomic(path, write)
+	err = writeLocalUsageExport(path, write)
 	if options.Destination == "" && errors.Is(err, system.ErrPrivateFileDestination) {
 		profile := os.Getenv("USERPROFILE")
 		if filepath.IsAbs(profile) {
 			fallback := filepath.Join(profile, "Downloads", filepath.Base(path))
 			if !strings.EqualFold(path, fallback) {
-				if fallbackErr := system.WritePrivateFileAtomic(fallback, write); fallbackErr == nil {
+				if fallbackErr := writeLocalUsageExport(fallback, write); fallbackErr == nil {
 					return fallback, nil
 				} else {
 					err = errors.Join(err, fmt.Errorf("profile Downloads: %w", fallbackErr))
@@ -68,6 +68,25 @@ func ExportUsage(options ExportOptions) (string, error) {
 		return "", fmt.Errorf("write export: %w", err)
 	}
 	return path, nil
+}
+
+var exportDriveType = windows.GetDriveType
+
+func writeLocalUsageExport(path string, write func(io.Writer) error) error {
+	volume := filepath.VolumeName(path)
+	if len(volume) != 2 || volume[1] != ':' {
+		return fmt.Errorf("%w: usage export requires a local drive", system.ErrPrivateFileDestination)
+	}
+	root, err := windows.UTF16PtrFromString(volume + `\`)
+	if err != nil {
+		return fmt.Errorf("%w: %w", system.ErrPrivateFileDestination, err)
+	}
+	switch exportDriveType(root) {
+	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE, windows.DRIVE_RAMDISK:
+		return system.WritePrivateFileAtomic(path, write)
+	default:
+		return fmt.Errorf("%w: usage export requires a local writable drive", system.ErrPrivateFileDestination)
+	}
 }
 
 func exportPath(options ExportOptions) (string, error) {

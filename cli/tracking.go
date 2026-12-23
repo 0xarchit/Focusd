@@ -87,8 +87,11 @@ func runStop() {
 
 	response, stopErr := stopDaemon(endpoint.Generation, coreapi.Call)
 	if stopErr == nil {
-		if warning := response.TrackingWarning(); warning != "" {
-			ui.PrintWarn(warning)
+		if warning := response.StopWarning(nil); warning != "" {
+			ui.PrintWarn("Focusd accepted shutdown with a tracking warning: " + warning)
+			if response.State == "guarded" || response.State == "failed" {
+				os.Exit(1)
+			}
 		}
 		if response.State == "deferred" {
 			ui.PrintInfo("Focusd will stop after the database operation finishes.")

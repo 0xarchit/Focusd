@@ -56,17 +56,7 @@ func runStatus() {
 		fmt.Println("  Run 'focusd start' to start tracking")
 	}
 
-	if storage.IsPaused() {
-		ui.PrintWarn("Tracking: PAUSED")
-	} else if daemon.Error != "" {
-		ui.PrintWarn(fmt.Sprintf("Tracking: TEMPORARILY UNAVAILABLE (%s)", daemon.Error))
-	} else if stateErr != nil {
-		ui.PrintWarn("Tracking: UNKNOWN (daemon state unavailable)")
-	} else if isRunning {
-		ui.PrintOK("Tracking: ACTIVE")
-	} else {
-		ui.PrintInfo("Tracking: INACTIVE (daemon not running)")
-	}
+	printTrackingState(storage.IsPaused(), isRunning, stateErr, daemon.Error)
 
 	if (!isRunning || daemon.Error != "") && system.HasUpdateTrackingNotice() {
 		ui.PrintWarn("Tracking was stopped for an update. If setup has finished and the daemon is stopped, run 'focusd start'.")
@@ -117,4 +107,22 @@ func runStatus() {
 		fmt.Println()
 	}
 
+}
+
+func printTrackingState(paused, running bool, stateErr error, trackingError string) {
+	switch {
+	case paused:
+		ui.PrintWarn("Tracking: PAUSED")
+		if trackingError != "" {
+			ui.PrintWarn(trackingError)
+		}
+	case trackingError != "":
+		ui.PrintWarn(fmt.Sprintf("Tracking: TEMPORARILY UNAVAILABLE (%s)", trackingError))
+	case stateErr != nil:
+		ui.PrintWarn("Tracking: UNKNOWN (daemon state unavailable)")
+	case running:
+		ui.PrintOK("Tracking: ACTIVE")
+	default:
+		ui.PrintInfo("Tracking: INACTIVE (daemon not running)")
+	}
 }

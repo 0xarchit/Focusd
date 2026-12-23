@@ -410,10 +410,8 @@ func prepareUpdateProcesses() (func() error, error) {
 	if !coreapi.StopAccepted(stopErr) {
 		return restart, fmt.Errorf("stop daemon before update: %w", stopErr)
 	}
-	if stopErr != nil {
-		ui.PrintWarn(fmt.Sprintf("Focusd accepted shutdown with a tracking warning: %v", stopErr))
-	} else if warning := stop.TrackingWarning(); warning != "" {
-		ui.PrintWarn(warning)
+	if warning := stop.StopWarning(stopErr); warning != "" {
+		ui.PrintWarn("Focusd accepted shutdown with a tracking warning: " + warning)
 	}
 	if err := control.waitForExit(filepath.Dir(endpoint.ExePath), false, 3*time.Second); err != nil {
 		return restart, fmt.Errorf("verify daemon shutdown: %w", err)

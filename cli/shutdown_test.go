@@ -55,7 +55,14 @@ func fakeShutdown(t *testing.T) (shutdownControl, *[]string, *int, *int) {
 }
 
 func TestInstallerShutdownRestoresTerminalsBeforeDaemonStop(t *testing.T) {
-	control, commands, _, _ := fakeShutdown(t)
+	control, commands, _, daemons := fakeShutdown(t)
+	var warning string
+	control.stopWarn = func(message string) {
+		if *daemons != 0 {
+			t.Fatal("warning reported before daemon exit")
+		}
+		warning = message
+	}
 	call := control.call
 	control.call = func(request coreapi.Request) (coreapi.Response, error) {
 		response, err := call(request)
@@ -69,6 +76,9 @@ func TestInstallerShutdownRestoresTerminalsBeforeDaemonStop(t *testing.T) {
 	}
 	if !reflect.DeepEqual(*commands, []string{"shutdown-clients", "status", "stop"}) {
 		t.Fatalf("shutdown sequence %v", *commands)
+	}
+	if warning != "tracking intervals saved for recovery" {
+		t.Fatalf("installer warning = %q", warning)
 	}
 }
 
@@ -211,8 +221,8 @@ func TestInstallerAbortRestoresDaemonAfterStop(t *testing.T) {
 			control, _, _, _ := fakeShutdown(t)
 			call, count := control.call, control.count
 			var stopRequested, restarted bool
-			var warning error
-			control.stopWarn = func(err error) { warning = err }
+			var warning string
+			control.stopWarn = func(message string) { warning = message }
 			started := control.now()
 			control.probe = func(_ coreapi.Request, _ time.Duration) (coreapi.Response, error) {
 				endpoint, _ := control.endpoint()
@@ -256,7 +266,7 @@ func TestInstallerAbortRestoresDaemonAfterStop(t *testing.T) {
 			err = control.prepare(`C:\Focusd`)
 			canContinue := tc.state == "guarded" || tc.state == "failed"
 			if canContinue {
-				if err != nil || restarted || warning == nil || control.now().Sub(started) < tc.exitsAt {
+				if err != nil || restarted || warning != "persistence was incomplete" || control.now().Sub(started) < tc.exitsAt {
 					t.Fatalf("installer did not wait for accepted shutdown: err=%v, restarted=%v", err, restarted)
 				}
 			} else if !errors.Is(err, errTrackingRestored) || errors.Is(err, errTrackingNeedsStart) || !restarted {

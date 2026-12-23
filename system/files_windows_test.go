@@ -143,8 +143,8 @@ func TestPrivateFilePublicationFailurePreservesLockedDestination(t *testing.T) {
 	if err := WritePrivateFileAtomic(path, func(w io.Writer) error {
 		_, err := io.WriteString(w, "replacement")
 		return err
-	}); err == nil {
-		t.Fatal("expected publication failure for delete-locked destination")
+	}); !errors.Is(err, ErrPrivateFileDestination) {
+		t.Fatalf("expected destination failure for delete-locked report, got %v", err)
 	}
 	content, err := os.ReadFile(path)
 	if err != nil || string(content) != "original" {

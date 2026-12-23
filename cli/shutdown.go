@@ -32,7 +32,7 @@ type shutdownControl struct {
 	now      func() time.Time
 	wait     func(time.Duration)
 	start    func(string) (uint32, error)
-	stopWarn func(error)
+	stopWarn func(string)
 }
 
 func runShutdownClients(args []string) {
@@ -43,9 +43,9 @@ func runShutdownClients(args []string) {
 	}
 	var stoppedWithWarning bool
 	control := shutdownControl{
-		stopWarn: func(err error) {
+		stopWarn: func(warning string) {
 			stoppedWithWarning = true
-			fmt.Fprintln(os.Stderr, "Focusd accepted shutdown with a tracking warning:", err)
+			fmt.Fprintln(os.Stderr, "Focusd accepted shutdown with a tracking warning:", warning)
 		},
 		endpoint: coreapi.ReadEndpoint,
 		call:     coreapi.Call,
@@ -143,15 +143,12 @@ func (control shutdownControl) prepare(directory string) error {
 		return fmt.Errorf("stop Focusd daemon: %w", stopErr)
 	}
 	if coreapi.StopAccepted(stopErr) {
-		if stopErr != nil {
-			if control.stopWarn != nil {
-				control.stopWarn(stopErr)
-			}
-		} else if warning := stop.TrackingWarning(); warning != "" {
-			fmt.Fprintln(os.Stderr, warning)
-		}
+		warning := stop.StopWarning(stopErr)
 		stopErr = control.waitForExit(directory, true, installerShutdownTimeout)
 		if stopErr == nil {
+			if warning != "" && control.stopWarn != nil {
+				control.stopWarn(warning)
+			}
 			return nil
 		}
 	}

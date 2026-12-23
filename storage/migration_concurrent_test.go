@@ -227,34 +227,27 @@ func TestConcurrentInitOnLegacyDatabase(t *testing.T) {
 		}
 	}
 
-	// Both processes may publish a snapshot. Every copy must be readable,
-	// and at least one must have the legacy layout for rollback.
-	backups, err := filepath.Glob(filepath.Join(dir, "focusd", "focusd.db.*.pre-v3"))
+	// Only the process that sees the legacy schema under the write lock
+	// may publish a snapshot. Check its layout, integrity and history.
+	backups := migrationBackups(dir)
+	if len(backups) != 1 {
+		t.Fatalf("expected one migration snapshot, got %v", backups)
+	}
+	backup, err := sql.Open("sqlite", readOnlyURI(backups[0]))
 	if err != nil {
-		t.Fatalf("failed to list migration backups: %v", err)
+		t.Fatal(err)
 	}
-	if len(backups) == 0 || len(backups) > 2 {
-		t.Fatalf("expected one or two migration snapshots, got %v", backups)
+	defer backup.Close()
+	var integrity string
+	if err := backup.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("snapshot integrity = %q, %v", integrity, err)
 	}
-	hasLegacyBackup := false
-	for _, path := range backups {
-		backup, err := sql.Open("sqlite", readOnlyURI(path))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var integrity string
-		integrityErr := backup.QueryRow(`PRAGMA integrity_check`).Scan(&integrity)
-		needs, shapeErr := inspectMigration(context.Background(), backup)
-		backup.Close()
-		if integrityErr != nil || integrity != "ok" {
-			t.Fatalf("integrity of %s = %q, %v", path, integrity, integrityErr)
-		}
-		if shapeErr != nil {
-			t.Fatalf("inspect %s: %v", path, shapeErr)
-		}
-		hasLegacyBackup = hasLegacyBackup || needs.v3Rebuild
+	needs, err := inspectMigration(context.Background(), backup)
+	if err != nil || !needs.v3Rebuild {
+		t.Fatalf("snapshot should have legacy schema: %v, %v", needs, err)
 	}
-	if !hasLegacyBackup {
-		t.Fatalf("no migration backup has the legacy schema: %v", backups)
+	var count int
+	if err := backup.QueryRow(`SELECT COUNT(*) FROM browsing_daily WHERE domain_or_title <> ''`).Scan(&count); err != nil || count != dates*(appsPerDate/2) {
+		t.Fatalf("snapshot legacy browsing rows = %d, %v", count, err)
 	}
 }

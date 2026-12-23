@@ -70,9 +70,20 @@ func (e *RPCError) Error() string {
 	return "daemon rejected the request"
 }
 
-// StopAccepted reports whether Call acknowledged a stop request. Guarded and
-// failed stop replies still schedule shutdown, but warn that persistence was
-// incomplete. This interpretation applies only to the stop command.
+// StopWarning reports a persistence warning from an acknowledged stop.
+// Older daemons sent guarded and failed warnings as RPC errors.
+func (r Response) StopWarning(err error) string {
+	if err != nil && StopAccepted(err) {
+		return err.Error()
+	}
+	if r.State == "guarded" || r.State == "failed" {
+		return r.Error
+	}
+	return r.TrackingWarning()
+}
+
+// StopAccepted reports whether Call acknowledged a stop request, including
+// legacy guarded and failed replies that still scheduled shutdown.
 func StopAccepted(err error) bool {
 	if err == nil {
 		return true

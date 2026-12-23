@@ -957,10 +957,10 @@ func (m *Model) renderHeader() string {
 	line := "  " + left + center(version, midWidth) + right
 	lines := []string{padRight(line, m.width)}
 	if m.daemonActive {
-		switch {
-		case m.daemonStatus.ManualPaused:
+		if m.daemonStatus.ManualPaused {
 			lines = append(lines, amberStyle.Render("TRACKING PAUSED"))
-		case m.daemonStatus.Error != "":
+		}
+		if m.daemonStatus.Error != "" {
 			reason := strings.Map(func(char rune) rune {
 				if unicode.IsControl(char) {
 					return ' '

@@ -157,35 +157,6 @@ func inspectMigration(ctx context.Context, q migrationRunner) (migrationNeeds, e
 	return needs, nil
 }
 
-// backupDatabaseFile copies focusd.db aside. The copy must succeed, otherwise
-// the migration refuses to run: this is the user's only copy of their history.
-func backupDatabaseFile() (string, error) {
-	dbPath, err := GetDBPath()
-	if err != nil {
-		return "", err
-	}
-	if _, err := os.Stat(dbPath); err != nil {
-		if os.IsNotExist(err) {
-			// Nothing to back up on a fresh install.
-			return "", nil
-		}
-		return "", err
-	}
-
-	id, err := backupID()
-	if err != nil {
-		return "", err
-	}
-	// Snapshot creation shares the prune lock, so a concurrent prune cannot
-	// delete this copy while it is being written and verified.
-	lock, err := lockBackupPrune(dbPath)
-	if err != nil {
-		return "", err
-	}
-	defer lock.Close()
-	return snapshotDatabase(dbPath + "." + id + migrationBackupSuffix)
-}
-
 func backupID() (string, error) {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
@@ -218,7 +189,7 @@ func BackupTrackingDatabase() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path, snapErr := snapshotDatabase(filepath.Join(dir, "focusd-"+id+".db"))
+	path, snapErr := snapshotDatabase(db, filepath.Join(dir, "focusd-"+id+".db"))
 	lock.Close()
 	if snapErr != nil {
 		return "", snapErr
@@ -228,7 +199,7 @@ func BackupTrackingDatabase() (string, error) {
 
 // snapshotDatabase is called under the backup lock. Only a synchronized and
 // validated snapshot is published under a name eligible for backup retention.
-func snapshotDatabase(dest string) (string, error) {
+func snapshotDatabase(source *sql.DB, dest string) (string, error) {
 	const stagePattern = ".focusd-snapshot-*.tmp"
 	dir := filepath.Dir(dest)
 	abandoned, err := listBackupFiles(filepath.Join(dir, stagePattern))
@@ -250,7 +221,7 @@ func snapshotDatabase(dest string) (string, error) {
 	if err := stageFile.Close(); err != nil {
 		return "", err
 	}
-	if _, err := db.Exec(`VACUUM INTO ?`, stage); err != nil {
+	if _, err := source.Exec(`VACUUM INTO ?`, stage); err != nil {
 		return "", fmt.Errorf("database snapshot: %w", err)
 	}
 	f, err := os.OpenFile(stage, os.O_RDWR, 0600)
@@ -352,23 +323,15 @@ func beginImmediate(ctx context.Context, conn *sql.Conn) error {
 func Migrate() error {
 	ctx := context.Background()
 
-	// This check only decides whether a backup is needed. The decision that
-	// matters is taken again under the lock below.
-	needs, err := inspectMigration(ctx, db)
+	dbPath, err := GetDBPath()
 	if err != nil {
-		return fmt.Errorf("inspect schema shape: %w", err)
+		return err
 	}
-
-	var backupPath string
-	if needs.any() {
-		backupPath, err = backupDatabaseFile()
-		if err != nil {
-			return fmt.Errorf("refusing to migrate without a database backup: %w", err)
-		}
-		if backupPath != "" {
-			log.Printf("INFO: database backed up to %s before migration", backupPath)
-		}
+	backupLock, err := lockBackupPrune(dbPath)
+	if err != nil {
+		return err
 	}
+	defer backupLock.Close()
 
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -391,9 +354,18 @@ func Migrate() error {
 		return fmt.Errorf("read schema version: %w", err)
 	}
 
-	needs, err = inspectMigration(ctx, conn)
+	needs, err := inspectMigration(ctx, conn)
 	if err != nil {
 		return fmt.Errorf("inspect schema shape: %w", err)
+	}
+
+	var backupPath string
+	if needs.any() {
+		backupPath, err = snapshotBeforeMigration(dbPath)
+		if err != nil {
+			return fmt.Errorf("refusing to migrate without a database backup: %w", err)
+		}
+		log.Printf("INFO: database backed up to %s before migration", backupPath)
 	}
 
 	changed := false
@@ -421,6 +393,23 @@ func Migrate() error {
 	}
 
 	return nil
+}
+
+// snapshotBeforeMigration reads the committed database through a separate
+// connection because VACUUM INTO cannot run inside the migration transaction.
+// The migration's write lock prevents changes until the snapshot and
+// conversion are both complete.
+func snapshotBeforeMigration(dbPath string) (string, error) {
+	source, err := sql.Open("sqlite", readOnlyURI(dbPath))
+	if err != nil {
+		return "", err
+	}
+	defer source.Close()
+	id, err := backupID()
+	if err != nil {
+		return "", err
+	}
+	return snapshotDatabase(source, dbPath+"."+id+migrationBackupSuffix)
 }
 
 // migrateCheckpointSchema adds the v4 session columns. changed reports whether
