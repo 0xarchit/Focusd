@@ -1,10 +1,12 @@
 package core
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"focusd/storage"
+	"focusd/system"
 )
 
 func saveOrphan(t *testing.T, start, lastSeen time.Time) {
@@ -85,5 +87,65 @@ func TestRecoverOrphanedSessionUsesGuardSample(t *testing.T) {
 	}
 	if len(sessions) != 1 || sessions[0].DurationSecs != 600 {
 		t.Fatalf("recovered = %+v; want one 600s interval ending at the guard sample", sessions)
+	}
+}
+
+func TestStartupRecoversTrustedHeartbeatAfterClockMovesBackward(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		name := "initial startup"
+		if retry {
+			name = "retry after calendar failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := testController(t)
+			start := time.Date(2026, 10, 18, 10, 0, 0, 0, time.Local)
+			accepted := start.Add(30 * time.Minute)
+			now := start.Add(-20 * time.Minute)
+			// The heartbeat extends beyond the last trusted clock sample.
+			// Recover to the sample without counting the extra five minutes.
+			saveOrphan(t, start, accepted.Add(5*time.Minute))
+			if err := storage.SaveClockState(storage.ClockState{
+				Version: 1, Accepted: &storage.ClockCheckpoint{WallUTC: accepted.UTC()},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			guard, err := NewClockGuard()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.guard = guard
+			c.needsRecovery = true
+			c.tracker.now = func() time.Time { return now }
+			c.readClockSample = func() (system.ClockSample, error) {
+				return system.ClockSample{WallUTC: now.UTC()}, nil
+			}
+			if retry {
+				c.tracker.calendarFactory = func() (*sessionCalendar, error) {
+					return nil, errors.New("calendar unavailable")
+				}
+			}
+
+			c.observe(true)
+			if retry {
+				state, err := storage.GetClockState()
+				if err != nil || state.Accepted == nil || !state.Accepted.WallUTC.Equal(accepted) {
+					t.Fatalf("failed recovery replaced its trusted bound: %+v, %v", state.Accepted, err)
+				}
+				c.tracker.calendarFactory = nil
+				c.observe(false)
+			}
+
+			sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
+			if err != nil || len(sessions) != 1 || sessions[0].DurationSecs != 1800 || !sessions[0].EndTime.Equal(accepted) {
+				t.Fatalf("recovered = %+v, err = %v; want 1800s ending at %s", sessions, err, accepted)
+			}
+			if c.guarded || c.needsRecovery {
+				t.Fatalf("startup did not resume tracking: guarded=%v, recovery=%v", c.guarded, c.needsRecovery)
+			}
+			state := c.guard.State()
+			if state.Accepted == nil || !state.Accepted.WallUTC.Equal(now) || !state.RetentionHold {
+				t.Fatalf("new clock baseline or retention hold missing: %+v", state)
+			}
+		})
 	}
 }

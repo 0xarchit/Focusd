@@ -66,6 +66,7 @@ type daemonController struct {
 	pendingStop      bool
 	guarded          bool
 	needsRecovery    bool
+	startupRecovery  bool
 	fault            string
 	sample           system.ClockSample
 	statusMu         sync.RWMutex
@@ -293,6 +294,9 @@ func (c *daemonController) data(clientID string) json.RawMessage {
 	return data
 }
 func (c *daemonController) observe(startup bool) {
+	if startup && c.needsRecovery {
+		c.startupRecovery = true
+	}
 	reader := c.readClockSample
 	if reader == nil {
 		reader = system.ReadClockSample
@@ -301,6 +305,24 @@ func (c *daemonController) observe(startup bool) {
 	if err != nil {
 		c.enterGuard(ClockEvent{}, err)
 		return
+	}
+	if c.startupRecovery {
+		if sample.WallUTC.IsZero() {
+			c.enterGuard(ClockEvent{}, fmt.Errorf("empty system clock sample"))
+			return
+		}
+		// Recover before publishing the new clock baseline. If recovery
+		// fails, the previous accepted clock remains available on retry.
+		bound := sample.WallUTC
+		if accepted := c.guard.State().Accepted; accepted != nil && accepted.WallUTC.After(bound) {
+			bound = accepted.WallUTC
+		}
+		if err := c.tracker.recoverOrphanedSessionAt(bound); err != nil {
+			c.enterGuard(ClockEvent{}, err)
+			return
+		}
+		c.startupRecovery = false
+		c.needsRecovery = false
 	}
 	event, err := c.guard.Observe(sample, startup)
 	if err != nil {
@@ -528,12 +550,7 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 			response.Error = fmt.Sprintf("save tracked activity: %v", err)
 			break
 		}
-		response.Error = rejectedIntervalWarning()
-		if response.Error == "" {
-			response.OK = true
-		} else {
-			response.State = "failed"
-		}
+		response.OK = true
 	case "stop":
 		if !c.guarded {
 			c.observe(false)
@@ -547,9 +564,6 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 			if err := c.tracker.flushPendingSessions(); err != nil && response.Error == "" {
 				response.Error = fmt.Sprintf("save tracked activity: %v", err)
 			}
-		}
-		if !c.guarded && response.Error == "" {
-			response.Error = rejectedIntervalWarning()
 		}
 		switch {
 		case c.guarded:

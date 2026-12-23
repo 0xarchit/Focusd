@@ -389,7 +389,7 @@ func prepareUpdateProcesses() (func() error, error) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	_, stopErr := updateRPC(coreapi.Request{Command: "stop", Generation: endpoint.Generation})
+	stop, stopErr := updateRPC(coreapi.Request{Command: "stop", Generation: endpoint.Generation})
 	var uncertain *coreapi.IPCOutcomeError
 	if !coreapi.StopAccepted(stopErr) && !errors.As(stopErr, &uncertain) {
 		return nil, fmt.Errorf("stop daemon before update: %w", stopErr)
@@ -401,6 +401,9 @@ func prepareUpdateProcesses() (func() error, error) {
 	restart := func() error { return control.restoreTracking(endpoint.ExePath) }
 	if stopErr != nil {
 		return restart, fmt.Errorf("stop daemon before update: %w", stopErr)
+	}
+	if warning := stop.TrackingWarning(); warning != "" {
+		ui.PrintWarn(warning)
 	}
 	if err := control.waitForExit(filepath.Dir(endpoint.ExePath), false, 3*time.Second); err != nil {
 		return restart, fmt.Errorf("verify daemon shutdown: %w", err)

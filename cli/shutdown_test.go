@@ -56,6 +56,14 @@ func fakeShutdown(t *testing.T) (shutdownControl, *[]string, *int, *int) {
 
 func TestInstallerShutdownRestoresTerminalsBeforeDaemonStop(t *testing.T) {
 	control, commands, _, _ := fakeShutdown(t)
+	call := control.call
+	control.call = func(request coreapi.Request) (coreapi.Response, error) {
+		response, err := call(request)
+		if request.Command == "stop" {
+			response.Data = json.RawMessage(`{"warning":"tracking intervals saved for recovery"}`)
+		}
+		return response, err
+	}
 	if err := control.prepare(`C:\Focusd`); err != nil {
 		t.Fatal(err)
 	}

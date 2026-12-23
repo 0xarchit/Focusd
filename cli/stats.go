@@ -35,7 +35,10 @@ func runStats() {
 }
 
 func daemonFlushWarning() string {
-	_, err := coreapi.Call(coreapi.Request{Command: "flush"})
+	response, err := coreapi.Call(coreapi.Request{Command: "flush"})
+	if err == nil {
+		return response.TrackingWarning()
+	}
 	var reply *coreapi.RPCError
 	if errors.As(err, &reply) {
 		return reply.Error()

@@ -48,6 +48,17 @@ type Response struct {
 	Data        json.RawMessage `json:"data,omitempty"`
 }
 
+// TrackingWarning reads the optional warning in a daemon status payload.
+func (r Response) TrackingWarning() string {
+	var status struct {
+		Warning string `json:"warning"`
+	}
+	if json.Unmarshal(r.Data, &status) != nil {
+		return ""
+	}
+	return status.Warning
+}
+
 type RPCError struct {
 	Response Response
 }

@@ -137,7 +137,11 @@ func (t *Tracker) recoveryBound() time.Time {
 }
 
 func (t *Tracker) recoverOrphanedSession() error {
-	recovered, err := storage.RecoverActiveSession(t.recoveryBound())
+	return t.recoverOrphanedSessionAt(t.recoveryBound())
+}
+
+func (t *Tracker) recoverOrphanedSessionAt(bound time.Time) error {
+	recovered, err := storage.RecoverActiveSession(bound)
 	if err != nil {
 		return fmt.Errorf("failed to recover active session from storage: %w", err)
 	}

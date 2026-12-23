@@ -164,6 +164,9 @@ func TestUpdatePreparationRequiresConfirmedTerminalExit(t *testing.T) {
 		}
 		commands = append(commands, request.Command)
 		data := json.RawMessage(`{"active_clients":0}`)
+		if request.Command == "stop" {
+			data = json.RawMessage(`{"warning":"tracking intervals saved for recovery"}`)
+		}
 		return coreapi.Response{OK: true, Data: data}, nil
 	}
 	updateCount = func(string, string) (int, error) { return 0, nil }

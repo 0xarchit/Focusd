@@ -119,12 +119,15 @@ func (control shutdownControl) prepare(directory string) error {
 		}
 		control.wait(100 * time.Millisecond)
 	}
-	_, stopErr := control.request(endpoint, "stop")
+	stop, stopErr := control.request(endpoint, "stop")
 	var uncertain *coreapi.IPCOutcomeError
 	if !coreapi.StopAccepted(stopErr) && !errors.As(stopErr, &uncertain) {
 		return fmt.Errorf("stop Focusd daemon: %w", stopErr)
 	}
 	if stopErr == nil {
+		if warning := stop.TrackingWarning(); warning != "" {
+			fmt.Fprintln(os.Stderr, warning)
+		}
 		stopErr = control.waitForExit(directory, true, installerShutdownTimeout)
 		if stopErr == nil {
 			return nil
