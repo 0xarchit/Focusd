@@ -68,7 +68,8 @@ func TestClockCorrectionKeepsElapsedActivityAndPresence(t *testing.T) {
 	for _, step := range []time.Duration{20 * time.Second, -20 * time.Second} {
 		t.Run(step.String(), func(t *testing.T) {
 			c := testController(t)
-			start := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+			now := time.Now()
+			start := now.Add(time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local).Sub(now))
 			sample := testClockSample(start.Add(19*time.Second).UTC(), 619, "boot")
 			c.readClockSample = func() (system.ClockSample, error) { return sample, nil }
 			c.tracker.now = func() time.Time { return sample.WallUTC.Local() }
@@ -83,7 +84,11 @@ func TestClockCorrectionKeepsElapsedActivityAndPresence(t *testing.T) {
 			// the original start, so a reused slice ID would lose activity.
 			corrected := start.Add(20*time.Second + step)
 			sample = testClockSample(corrected.UTC(), 620, "boot")
+			sample.ObservedAt = corrected
 			c.observe(false)
+			if active := c.tracker.currentSession; active == nil || active.StartTime != corrected || active.StartTime == active.StartTime.Round(0) {
+				t.Fatalf("replacement session lost its monotonic start: %+v", active)
+			}
 			state := c.guard.State()
 			if c.guarded || state.Epoch != 0 || state.RetentionHold || storage.RetentionHeld() || !c.reminders.presentSince.Equal(start) {
 				t.Fatalf("correction interrupted tracking, reminders or cleanup: %+v", state)

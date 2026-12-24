@@ -232,3 +232,36 @@ func TestPrivacyModeChangeRotatesNonBrowserInterval(t *testing.T) {
 		t.Fatal("prior valid interval was lost")
 	}
 }
+
+func TestPollUsesOnePrivacyModeWhileConfigChanges(t *testing.T) {
+	dir := setupTestDB(t)
+	path := filepath.Join(dir, "focusd", "config.json")
+	if err := system.SetPrivacyMode("titles"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+	changeConfig := false
+	tracker := &Tracker{now: func() time.Time {
+		if changeConfig {
+			changeConfig = false
+			if err := os.WriteFile(path, []byte(`{"privacy_mode":`), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return now
+	}}
+	tracker.applyPoll(&pollObservation{exeName: "editor.exe", appID: "editor|test", title: "First document"})
+
+	now = now.Add(time.Minute)
+	changeConfig = true
+	next := &pollObservation{exeName: "notepad.exe", appID: "notepad|test", title: "Sensitive document"}
+	tracker.applyPoll(next)
+	if active := tracker.currentSession; active == nil || active.PrivacyMode != "titles" || active.WindowTitle != next.title {
+		t.Fatalf("observation mixed privacy policies: %+v", active)
+	}
+
+	tracker.applyPoll(next)
+	if active := tracker.currentSession; active == nil || active.PrivacyMode != "strict" || active.WindowTitle != "[redacted]" {
+		t.Fatalf("next observation did not enforce strict fallback: %+v", active)
+	}
+}

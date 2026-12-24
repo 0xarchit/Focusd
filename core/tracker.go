@@ -555,11 +555,12 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 	// Compute the stored form once: the comparison below must see the same
 	// text that gets persisted, or a private or redacted title looks changed
 	// on every poll and splits the session.
-	classified := ClassifyObservation(obs.exeName, obs.exePath, obs.title)
+	mode := system.GetPrivacyMode()
+	classified := classifyWindow(obs.exeName, obs.exePath, obs.title, mode)
 	stored := classified.StoredTitle
 
 	if t.currentSession != nil {
-		policyChanged := t.currentSession.PrivacyMode != "" && t.currentSession.PrivacyMode != system.GetPrivacyMode()
+		policyChanged := t.currentSession.PrivacyMode != "" && t.currentSession.PrivacyMode != mode
 		// Identity, not the exe base name, decides whether this is the same
 		// app. Firefox and Firefox Nightly share a base name.
 		isSameApp := t.currentSession.AppID == obs.appID &&
@@ -572,7 +573,7 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 			return
 		}
 		if isSameApp && obs.title == "" && policyChanged {
-			classified = ClassifyObservation(obs.exeName, obs.exePath, t.currentSession.WindowTitle)
+			classified = classifyWindow(obs.exeName, obs.exePath, t.currentSession.WindowTitle, mode)
 			stored = classified.StoredTitle
 		}
 
@@ -583,7 +584,7 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 		isSameTitle := t.currentSession.WindowTitle == stored
 		if isBrowser && isSameApp {
 			if !t.currentSession.SiteKnown {
-				previous := ClassifyObservation(t.currentSession.ExeName, t.currentSession.ExePath, t.currentSession.WindowTitle)
+				previous := classifyWindow(t.currentSession.ExeName, t.currentSession.ExePath, t.currentSession.WindowTitle, mode)
 				t.currentSession.SiteName, t.currentSession.SiteKnown = previous.SiteName, true
 			}
 			isSameTitle = t.currentSession.SiteName == classified.SiteName && cleanWindowTitle(t.currentSession.WindowTitle, obs.exeName) ==
@@ -613,7 +614,7 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 		return
 	}
 	t.startSession(activeSession{
-		PrivacyMode: system.GetPrivacyMode(),
+		PrivacyMode: mode,
 		SiteName:    classified.SiteName, SiteKnown: true, Generation: generation,
 		AppName:     displayName,
 		ExeName:     obs.exeName,
@@ -805,7 +806,8 @@ func (t *Tracker) rotateActiveSessionAtMidnight() {
 		return
 	}
 
-	now := t.clock()
+	start := t.currentSession.StartTime
+	now := boundedEnd(start, t.clock())
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	date := dateStr(midnight)
 	if t.currentSession.calendar != nil {
@@ -838,7 +840,8 @@ func (t *Tracker) rotateActiveSessionAtMidnight() {
 	}
 	t.pendingSessions = append(t.pendingSessions, slices...)
 
-	t.currentSession.StartTime = midnight
+	// Shift the live baseline to midnight while retaining its monotonic reading.
+	t.currentSession.StartTime = start.Add(midnight.Sub(start.Round(0)))
 	t.currentSession.SliceID = sliceID(t.currentSession.SessionID, midnight)
 	t.currentSession.Date = date
 

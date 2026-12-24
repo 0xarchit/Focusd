@@ -360,7 +360,11 @@ func (c *daemonController) observe(startup bool) {
 		if resume && previous != nil && c.tracker.calendarErr == nil {
 			// Keep the foreground observation until the next poll. A new
 			// identity avoids a duplicate slice if the clock moved back.
-			c.tracker.startSession(*previous, sample.WallUTC.Local())
+			started := sample.ObservedAt
+			if started.IsZero() {
+				started = sample.WallUTC.Local()
+			}
+			c.tracker.startSession(*previous, started)
 		}
 		c.tracker.mu.Unlock()
 		if c.checkCalendarFault() {
