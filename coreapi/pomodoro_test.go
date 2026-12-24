@@ -194,6 +194,51 @@ func TestStartPomodoroClampsMinutes(t *testing.T) {
 	}
 }
 
+// TestLoadPomodoroStateRawDiscardsPartialDecode pins L43: a corrupt record
+// must not leave Active set and block every later start. The raw text is kept
+// so the next CAS write can replace it.
+func TestLoadPomodoroStateRawDiscardsPartialDecode(t *testing.T) {
+	setupPomodoroEnv(t)
+	corrupt := `{"active":true,"duration_minutes":"not-a-number"}`
+	if err := storage.SetConfig("pomodoro_state", corrupt); err != nil {
+		t.Fatal(err)
+	}
+
+	state, raw := LoadPomodoroStateRaw()
+	if state.Active || state.Duration != defaultPomodoroMinutes {
+		t.Fatalf("partial decode leaked into state: %+v", state)
+	}
+	if raw != corrupt {
+		t.Fatalf("raw = %q; want the corrupt record kept for replacement", raw)
+	}
+	if err := StartPomodoro(5); err != nil {
+		t.Fatalf("a corrupt record still blocks starting: %v", err)
+	}
+}
+
+// TestGetPomodoroStatusClampsDuration pins that an out-of-range stored
+// duration cannot reach the TUI, which divides by it.
+func TestGetPomodoroStatusClampsDuration(t *testing.T) {
+	setupPomodoroEnv(t)
+	for _, test := range []struct {
+		stored int
+		want   int
+	}{
+		{1 << 62, MaxPomodoroMinutes},
+		{0, 1},
+		{-5, 1},
+	} {
+		state := &PomodoroState{Active: true, StartTime: time.Now(), Duration: test.stored}
+		if err := SavePomodoroState(state); err != nil {
+			t.Fatal(err)
+		}
+		active, _, total := GetPomodoroStatus()
+		if !active || total != test.want {
+			t.Errorf("stored duration %d: active=%v total=%d; want %d", test.stored, active, total, test.want)
+		}
+	}
+}
+
 func TestCheckPomodoroMigratesLegacyFile(t *testing.T) {
 	setupPomodoroEnv(t)
 

@@ -7,18 +7,23 @@ import (
 	"focusd/system"
 )
 
-// browserTracker builds a tracker whose config makes chrome a browser, so the
-// cleaned-title comparison path is exercised.
-func browserTracker(t *testing.T) *Tracker {
+// sessionTestTracker exercises title and app changes within one local day.
+func sessionTestTracker(t *testing.T) *Tracker {
 	t.Helper()
 	setupTestDB(t)
 
 	// IsBrowser reads config.json; without an entry chrome.exe is already a
 	// default browser, so no setup is needed beyond the tracker itself.
-	return &Tracker{pollInterval: time.Second}
+	return &Tracker{
+		pollInterval: time.Second,
+		now: func() time.Time {
+			return time.Date(2026, time.June, 26, 12, 0, 0, 0, time.Local)
+		},
+	}
 }
 
-func newSession(appID, exeName, title string) *activeSession {
+func newSession(tracker *Tracker, appID, exeName, title string) *activeSession {
+	start := tracker.clock().Add(-time.Hour)
 	return &activeSession{
 		AppName:     system.TitleCaseExe(exeName),
 		ExeName:     exeName,
@@ -27,18 +32,18 @@ func newSession(appID, exeName, title string) *activeSession {
 		// Started well in the past: closeCurrentSession discards sessions
 		// shorter than a second, which would otherwise make these tests pass
 		// for the wrong reason.
-		StartTime: time.Now().Add(-time.Hour),
-		Date:      "2026-06-26",
+		StartTime: start,
+		Date:      dateStr(start),
 	}
 }
 
 // TestBrowserTitleNoiseDoesNotSplitSession is the regression guard for session
 // churn: a title that ticks must not close and reopen the session.
 func TestBrowserTitleNoiseDoesNotSplitSession(t *testing.T) {
-	tracker := browserTracker(t)
+	tracker := sessionTestTracker(t)
 
 	const appID = "chrome|abc12345"
-	tracker.currentSession = newSession(appID, "chrome.exe", "GitHub - Google Chrome")
+	tracker.currentSession = newSession(tracker, appID, "chrome.exe", "GitHub - Google Chrome")
 	originalStart := tracker.currentSession.StartTime
 
 	// The same page, with the decorations a browser adds and removes.
@@ -68,10 +73,10 @@ func TestBrowserTitleNoiseDoesNotSplitSession(t *testing.T) {
 }
 
 func TestBrowserRealNavigationSplitsSession(t *testing.T) {
-	tracker := browserTracker(t)
+	tracker := sessionTestTracker(t)
 
 	const appID = "chrome|abc12345"
-	tracker.currentSession = newSession(appID, "chrome.exe", "GitHub - Google Chrome")
+	tracker.currentSession = newSession(tracker, appID, "chrome.exe", "GitHub - Google Chrome")
 
 	tracker.applyPoll(&pollObservation{
 		exeName: "chrome.exe",
@@ -93,11 +98,10 @@ func TestBrowserRealNavigationSplitsSession(t *testing.T) {
 // TestNonBrowserIgnoresTitleChanges documents that a non-browser app keeps one
 // session across title changes.
 func TestNonBrowserIgnoresTitleChanges(t *testing.T) {
-	setupTestDB(t)
-	tracker := &Tracker{pollInterval: time.Second}
+	tracker := sessionTestTracker(t)
 
 	const appID = "notepad|abc12345"
-	tracker.currentSession = newSession(appID, "notepad.exe", "notes - Untitled")
+	tracker.currentSession = newSession(tracker, appID, "notepad.exe", "notes - Untitled")
 
 	// A cosmetic difference in the raw title does not close a non-browser
 	// session. A file being renamed is not new activity, and splitting on it
@@ -119,10 +123,9 @@ func TestNonBrowserIgnoresTitleChanges(t *testing.T) {
 // TestNonBrowserSwitchesOnDifferentExe confirms the app transition still
 // happens for non-browsers.
 func TestNonBrowserSwitchesOnDifferentExe(t *testing.T) {
-	setupTestDB(t)
-	tracker := &Tracker{pollInterval: time.Second}
+	tracker := sessionTestTracker(t)
 
-	tracker.currentSession = newSession("notepad|abc12345", "notepad.exe", "notes")
+	tracker.currentSession = newSession(tracker, "notepad|abc12345", "notepad.exe", "notes")
 
 	tracker.applyPoll(&pollObservation{
 		exeName: "word.exe",
@@ -141,10 +144,9 @@ func TestNonBrowserSwitchesOnDifferentExe(t *testing.T) {
 // TestDifferentInstallsAlwaysSplit covers issue #17: the same exe name from two
 // installs must not continue one session.
 func TestDifferentInstallsAlwaysSplit(t *testing.T) {
-	setupTestDB(t)
-	tracker := &Tracker{pollInterval: time.Second}
+	tracker := sessionTestTracker(t)
 
-	tracker.currentSession = newSession("firefox|11111111", "firefox.exe", "Page — Mozilla Firefox")
+	tracker.currentSession = newSession(tracker, "firefox|11111111", "firefox.exe", "Page — Mozilla Firefox")
 
 	tracker.applyPoll(&pollObservation{
 		exeName: "firefox.exe",

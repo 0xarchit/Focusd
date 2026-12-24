@@ -72,14 +72,23 @@ Set per-executable limits (`focusd limit chrome.exe 60`). The daemon notifies on
 Whitelisted executables are skipped entirely by the tracker (never recorded).
 
 ### Data export
-Export all history from Settings, or the selected date range with `e` in Stats. CSV and JSON files are saved to `%USERPROFILE%\Downloads`. Exports use a private Windows ACL and atomic replacement; CSV text is escaped to prevent spreadsheet formulas. You can also open the SQLite database directly at `%APPDATA%\focusd\focusd.db`.
+Export all history from Settings, or the selected date range with `e` in Stats. CSV and JSON files go to the Windows Downloads folder, with `%USERPROFILE%\Downloads` as a fallback when the configured destination fails private-file checks or the report cannot be published there. Exports require a local volume that enforces Windows ACLs and use atomic replacement. Focusd escapes CSV text to prevent spreadsheet formulas. You can also open the SQLite database directly at `%APPDATA%\focusd\focusd.db`.
 
 ### Auto-update
-`focusd update` checks the latest GitHub release, verifies the downloaded installer, and runs it silently. The daemon stops before install and restarts afterwards. The installer runs with per-user permissions.
+`focusd update` checks the latest GitHub release, verifies the downloaded installer, and runs it silently. The daemon stops before installation and normally restarts when setup finishes. Run `focusd status` after setup to check tracking. If setup stopped early, the status notice tells you how to resume. The installer runs with per-user permissions.
 
 If an older updater reports `verify daemon shutdown`, close any open Focusd terminal windows, run `focusd stop`, wait for the daemon to exit, then retry `focusd update`.
 
 > **Verification.** The auto-updater verifies the installer against `checksums.txt` and keeps it locked until it exits. You can use the same SHA-256 checksums for manual downloads. Releases with GitHub build provenance also support `gh attestation verify .\focusd_setup.exe -R 0xarchit/Focusd`. Pass the portable ZIP filename to verify that download. Windows releases are unsigned, so SmartScreen may show an unknown publisher prompt.
+
+### Returning to v1.0.x after an upgrade
+
+The older writer needs the original database layout. Before reinstalling v1.0.x:
+
+1. Close the Focusd terminal and stop tracking with `focusd stop`. Wait for `focusd_daemon.exe` to exit. Keep Focusd stopped while moving the database.
+2. Look in `%APPDATA%\focusd` for `focusd.db.*.pre-v3`. Open candidates read-only in a SQLite tool, run `PRAGMA integrity_check;`, and look up the table definitions with `SELECT sql FROM sqlite_schema WHERE name IN ('apps_daily','sessions');`. A v1.0.x-compatible snapshot returns `ok`, has `UNIQUE(date, exe_name)` on `apps_daily`, and has no `app_id` column in `apps_daily` or `sessions`. Check that its history is the history you intend to restore. More than one verified snapshot can share the suffix.
+3. Move the current `focusd.db` and any `focusd.db-wal` and `focusd.db-shm` files together to a separate folder. Copy the selected legacy snapshot into `%APPDATA%\focusd\focusd.db`. Keep the original snapshot and the moved files.
+4. Install or launch the v1.0.x release. The restored database contains history through its snapshot date. The moved database preserves any history recorded after the upgrade.
 
 ---
 
@@ -88,7 +97,7 @@ If an older updater reports `verify daemon shutdown`, close any open Focusd term
 ```
 focusd                       Launch interactive TUI (default)
 focusd start                 Start the background daemon
-focusd stop                  Stop the daemon (graceful via IPC, falls back to kill)
+focusd stop                  Request graceful shutdown of the current daemon
 focusd status        (s)     Daemon + tracking status with today's top 5 apps
 focusd stats         (st)    Full daily breakdown: top apps + grouped browsing
 focusd pause         (p)     Pause tracking (daemon keeps running, drops samples)
@@ -236,7 +245,7 @@ focusd is built for privacy by design:
 
 ## Building from Source
 
-**Requirements.** Windows and Go **1.26.11 or newer**. The release workflow uses **Go 1.27.4**, specified by the `toolchain` directive in `go.mod`. Install NSIS and add `makensis` to `PATH` to build the installer.
+**Requirements.** Windows and Go **1.26.11 or newer**. The release workflow uses **Go 1.27.5**, specified by the `toolchain` directive in `go.mod`. Install NSIS and add `makensis` to `PATH` to build the installer.
 
 Run `.\tests\windows-sandbox\run.ps1` from PowerShell on a host with Windows Sandbox enabled. It builds the current checkout, then checks startup choices, verified silent upgrades, notifications, and registry cleanup in a disposable guest.
 

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"focusd/coreapi"
 	"focusd/storage"
@@ -39,6 +40,8 @@ const persistInterval = 30 * time.Second
 
 type Tracker struct {
 	writeCheckpoint func([]*storage.Session, *storage.ActiveSessionRecord) error
+	// now is the wall-clock seam; nil means time.Now.
+	now             func() time.Time
 	ipcHandlers     sync.WaitGroup
 	ipcDone         chan struct{}
 	calendarFactory func() (*sessionCalendar, error)
@@ -93,6 +96,14 @@ func (t *Tracker) Start() error {
 	return t.startControlled()
 }
 
+// clock reads the wall clock through the test seam.
+func (t *Tracker) clock() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
 func (t *Tracker) Stop() {
 	t.cancel()
 }
@@ -112,8 +123,25 @@ func clearActiveSessionLogged() {
 	log.Printf("ERROR: failed to clear active session: %v", err)
 }
 
+// recoveryBound is the latest wall-clock instant an orphaned interval may be
+// billed to: the current clock, held back to the last sample the clock guard
+// accepted so a stepped clock cannot bill time that never elapsed.
+func (t *Tracker) recoveryBound() time.Time {
+	bound := t.clock()
+	if t.controller != nil && t.controller.guard != nil {
+		if accepted := t.controller.guard.State().Accepted; accepted != nil && accepted.WallUTC.Before(bound) {
+			bound = accepted.WallUTC
+		}
+	}
+	return bound
+}
+
 func (t *Tracker) recoverOrphanedSession() error {
-	recovered, err := storage.RecoverActiveSession()
+	return t.recoverOrphanedSessionAt(t.recoveryBound())
+}
+
+func (t *Tracker) recoverOrphanedSessionAt(bound time.Time) error {
+	recovered, err := storage.RecoverActiveSession(bound)
 	if err != nil {
 		return fmt.Errorf("failed to recover active session from storage: %w", err)
 	}
@@ -177,7 +205,7 @@ func splitRecoveredAtMidnight(s *storage.Session) []*storage.Session {
 			segment.StartTime = start
 			segment.SliceID = sliceID(s.SessionID, start)
 			segment.Date = date
-			segment.DurationSecs = int(s.EndTime.Sub(start).Seconds())
+			segment.DurationSecs = int(s.EndTime.Unix() - start.Unix())
 			out = append(out, &segment)
 			return out
 		}
@@ -187,7 +215,7 @@ func splitRecoveredAtMidnight(s *storage.Session) []*storage.Session {
 		segment.SliceID = sliceID(s.SessionID, start)
 		segment.EndTime = nextMidnight
 		segment.Date = date
-		segment.DurationSecs = int(nextMidnight.Sub(start).Seconds())
+		segment.DurationSecs = int(nextMidnight.Unix() - start.Unix())
 		out = append(out, &segment)
 
 		start = nextMidnight
@@ -211,34 +239,67 @@ func (t *Tracker) needsPersist() bool {
 // persistActiveSession writes the active session unless nothing changed and the
 // throttle window has not elapsed. lastSeen still advances on the slow tick, so
 // orphan recovery does not bill a crash as active time.
-func (t *Tracker) persistActiveSession() {
-	t.writeActiveSession(false)
+func (t *Tracker) persistActiveSession() error {
+	return t.writeActiveSession(false)
 }
 
-func (t *Tracker) forcePersistActiveSession() {
-	t.writeActiveSession(true)
+func (t *Tracker) forcePersistActiveSession() error {
+	return t.writeActiveSession(true)
+}
+
+// indexOfInterval finds the pending interval a rejected slice came from.
+func indexOfInterval(sessions []*storage.Session, target *storage.Session) int {
+	for i, session := range sessions {
+		if session == nil {
+			continue
+		}
+		if session.SliceID != "" && session.SliceID == target.SliceID {
+			return i
+		}
+		if session.SessionID == target.SessionID && session.StartTime.Equal(target.StartTime) {
+			return i
+		}
+	}
+	return -1
 }
 
 // writeActiveSession snapshots the session under t.mu and performs the SQLite
 // write outside it: a busy or slow disk must not stall the poll loop or the
 // IPC handlers queued on the mutex.
-func (t *Tracker) writeActiveSession(force bool) {
+//
+// A validation error is permanent for the interval that caused it, so that
+// interval is saved separately for recovery and the rest of the checkpoint
+// retried. Intervals stay pending until one of the writes succeeds.
+func (t *Tracker) writeActiveSession(force bool) error {
 	t.checkpointMu.Lock()
 	defer t.checkpointMu.Unlock()
 	t.mu.Lock()
 	if t.calendarErr != nil {
+		err := t.calendarErr
 		t.mu.Unlock()
-		return
+		return err
 	}
 
-	now := time.Now()
+	now := t.clock()
 	changed := t.needsPersist()
 	if !force && len(t.pendingSessions) == 0 && t.currentSession != nil && !changed && now.Sub(t.lastPersistAt) < persistInterval {
 		t.mu.Unlock()
-		return
+		return nil
 	}
 	var record *storage.ActiveSessionRecord
 	if t.currentSession != nil {
+		start := t.currentSession.StartTime
+		// The wall clock can step between Observe and session creation.
+		// Bound the heartbeat by both elapsed activity and the accepted sample.
+		lastSeen := start.Round(0).Add(max(now.Sub(start), 0))
+		if t.controller != nil && t.controller.guard != nil {
+			if accepted := t.controller.guard.State().Accepted; accepted != nil && accepted.WallUTC.Before(lastSeen) {
+				lastSeen = accepted.WallUTC
+			}
+		}
+		if lastSeen.Before(start) {
+			lastSeen = start.Round(0)
+		}
 		record = &storage.ActiveSessionRecord{
 			SessionID:   t.currentSession.SessionID,
 			SliceID:     t.currentSession.SliceID,
@@ -251,23 +312,29 @@ func (t *Tracker) writeActiveSession(force bool) {
 			AppID:       t.currentSession.AppID,
 			WindowTitle: t.currentSession.WindowTitle,
 			StartTime:   t.currentSession.StartTime,
-			LastSeen:    now,
+			LastSeen:    lastSeen,
 			Date:        t.currentSession.Date,
 		}
 	}
-	originals := append([]*storage.Session(nil), t.pendingSessions...)
+	pending := t.pendingSessions[:0]
+	for _, session := range t.pendingSessions {
+		if session != nil {
+			pending = append(pending, session)
+		}
+	}
+	t.pendingSessions = pending
+	originals := append([]*storage.Session(nil), pending...)
+	remaining := append([]*storage.Session(nil), originals...)
 	sessions := make([]*storage.Session, len(originals))
 	for i, session := range originals {
-		if session != nil {
-			clone := *session
-			sessions[i] = &clone
-		}
+		clone := *session
+		sessions[i] = &clone
 	}
 	active := t.currentSession
 	write := t.writeCheckpoint
 	t.mu.Unlock()
 	for _, session := range sessions {
-		if session != nil && !session.SiteKnown {
+		if !session.SiteKnown {
 			classified := ClassifyObservation(session.ExeName, session.ExePath, session.WindowTitle)
 			session.WindowTitle, session.SiteName, session.SiteKnown = classified.StoredTitle, classified.SiteName, true
 		}
@@ -275,29 +342,59 @@ func (t *Tracker) writeActiveSession(force bool) {
 	if write == nil {
 		write = storage.WriteCheckpoint
 	}
-	if err := write(sessions, record); err != nil {
+	quarantined := make(map[*storage.Session]bool)
+	var err, archiveErr error
+	for {
+		err = write(sessions, record)
+		if err == nil {
+			break
+		}
+		var invalid *storage.InvalidSessionError
+		if !errors.As(err, &invalid) {
+			break
+		}
+		index := indexOfInterval(sessions, &invalid.Slice)
+		if index < 0 {
+			// The rejection cannot be attributed to a pending interval; keep it
+			// pending rather than dropping data we do not understand.
+			break
+		}
+		if saveErr := storage.SaveRejectedInterval(invalid); saveErr != nil {
+			// Leave this interval pending and give the healthy rows a chance
+			// to commit even if the recovery write was unavailable.
+			archiveErr = fmt.Errorf("preserve rejected tracking interval: %w", saveErr)
+		} else {
+			log.Printf("WARN: stored rejected tracking interval for recovery: %v", err)
+			quarantined[remaining[index]] = true
+		}
+		sessions = append(sessions[:index], sessions[index+1:]...)
+		remaining = append(remaining[:index], remaining[index+1:]...)
+	}
+
+	if err != nil {
+		err = errors.Join(err, archiveErr)
 		t.mu.Lock()
 		t.sessionWriteErr = err
+		t.pendingSessions = dropSessions(t.pendingSessions, quarantined)
 		t.mu.Unlock()
 		log.Printf("ERROR: failed to save active session: %v", err)
-		return
+		return err
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.sessionWriteErr = nil
+	t.sessionWriteErr = archiveErr
+	finished := make(map[*storage.Session]bool, len(remaining)+len(quarantined))
+	for _, session := range remaining {
+		finished[session] = true
+	}
+	for session := range quarantined {
+		finished[session] = true
+	}
 	// Direct helper callers may append while SQLite is busy. Remove only the
-	// snapshot that committed; preserve newer pending intervals and identities.
-	prefixMatches := len(t.pendingSessions) >= len(originals)
-	for i, original := range originals {
-		if !prefixMatches || t.pendingSessions[i] != original {
-			prefixMatches = false
-			break
-		}
-	}
-	if prefixMatches {
-		t.pendingSessions = t.pendingSessions[len(originals):]
-	}
+	// intervals this checkpoint committed or quarantined; preserve newer
+	// pending intervals and identities.
+	t.pendingSessions = dropSessions(t.pendingSessions, finished)
 	// Only mark as persisted when the same session is still active; a newer
 	// session started mid-write sets its own bookkeeping on its first persist.
 	if record != nil && t.currentSession == active && t.currentSession != nil &&
@@ -313,6 +410,21 @@ func (t *Tracker) writeActiveSession(force bool) {
 	}
 	t.lastPersistAt = now
 	t.persistWrites++
+	return archiveErr
+}
+
+// dropSessions removes the marked pointers from a pending queue in place.
+func dropSessions(pending []*storage.Session, marked map[*storage.Session]bool) []*storage.Session {
+	if len(marked) == 0 {
+		return pending
+	}
+	kept := pending[:0]
+	for _, session := range pending {
+		if !marked[session] {
+			kept = append(kept, session)
+		}
+	}
+	return kept
 }
 
 // readIdleSeconds is a seam over the Win32 idle clock so session accounting
@@ -349,7 +461,7 @@ func (t *Tracker) detectWallClockGap() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	now := time.Now()
+	now := t.clock()
 	if t.lastPollAt.IsZero() {
 		t.lastPollAt = now
 		return
@@ -403,7 +515,7 @@ func (t *Tracker) poll() {
 			t.controller.reminders.setPresent(time.Now(), false)
 		}
 		t.mu.Lock()
-		t.closeCurrentSessionAt(time.Now().Add(-idleFor))
+		t.closeCurrentSessionAt(t.clock().Add(-idleFor))
 		t.mu.Unlock()
 		return
 	}
@@ -443,11 +555,12 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 	// Compute the stored form once: the comparison below must see the same
 	// text that gets persisted, or a private or redacted title looks changed
 	// on every poll and splits the session.
-	classified := ClassifyObservation(obs.exeName, obs.exePath, obs.title)
+	mode := system.GetPrivacyMode()
+	classified := classifyWindow(obs.exeName, obs.exePath, obs.title, mode)
 	stored := classified.StoredTitle
 
 	if t.currentSession != nil {
-		policyChanged := t.currentSession.PrivacyMode != "" && t.currentSession.PrivacyMode != system.GetPrivacyMode()
+		policyChanged := t.currentSession.PrivacyMode != "" && t.currentSession.PrivacyMode != mode
 		// Identity, not the exe base name, decides whether this is the same
 		// app. Firefox and Firefox Nightly share a base name.
 		isSameApp := t.currentSession.AppID == obs.appID &&
@@ -460,7 +573,7 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 			return
 		}
 		if isSameApp && obs.title == "" && policyChanged {
-			classified = ClassifyObservation(obs.exeName, obs.exePath, t.currentSession.WindowTitle)
+			classified = classifyWindow(obs.exeName, obs.exePath, t.currentSession.WindowTitle, mode)
 			stored = classified.StoredTitle
 		}
 
@@ -471,7 +584,7 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 		isSameTitle := t.currentSession.WindowTitle == stored
 		if isBrowser && isSameApp {
 			if !t.currentSession.SiteKnown {
-				previous := ClassifyObservation(t.currentSession.ExeName, t.currentSession.ExePath, t.currentSession.WindowTitle)
+				previous := classifyWindow(t.currentSession.ExeName, t.currentSession.ExePath, t.currentSession.WindowTitle, mode)
 				t.currentSession.SiteName, t.currentSession.SiteKnown = previous.SiteName, true
 			}
 			isSameTitle = t.currentSession.SiteName == classified.SiteName && cleanWindowTitle(t.currentSession.WindowTitle, obs.exeName) ==
@@ -495,41 +608,43 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 	identity := system.ResolveIdentity(obs.exeName, obs.exePath)
 	displayName := system.ResolveDisplayName(identity.AppID, identity.ExeName, identity.DisplayName)
 
-	sessionID, err := randomClockID()
-	if err != nil {
-		log.Printf("ERROR: session identity unavailable: %v", err)
-		return
-	}
 	generation, err := storage.GetDataGeneration()
 	if err != nil {
 		log.Printf("ERROR: data generation unavailable: %v", err)
 		return
 	}
-	started := time.Now()
-	var calendar *sessionCalendar
-	date := dateStr(started)
-	if t.calendarFactory != nil {
-		calendar, err = t.calendarFactory()
-		if err == nil {
-			date, err = calendar.date(started)
-		}
-		if err != nil {
-			t.calendarErr = err
-			return
-		}
-	}
-	t.currentSession = &activeSession{
-		calendar:    calendar,
-		PrivacyMode: system.GetPrivacyMode(),
-		SessionID:   sessionID, SliceID: sliceID(sessionID, started), SiteName: classified.SiteName, SiteKnown: true, Generation: generation,
+	t.startSession(activeSession{
+		PrivacyMode: mode,
+		SiteName:    classified.SiteName, SiteKnown: true, Generation: generation,
 		AppName:     displayName,
 		ExeName:     obs.exeName,
 		ExePath:     obs.exePath,
 		AppID:       obs.appID,
 		WindowTitle: stored,
-		StartTime:   started,
-		Date:        date,
+	}, t.clock())
+}
+
+// startSession starts a distinct interval from an already classified
+// foreground observation. Caller holds t.mu.
+func (t *Tracker) startSession(s activeSession, started time.Time) {
+	id, err := randomClockID()
+	if err != nil {
+		log.Printf("ERROR: session identity unavailable: %v", err)
+		return
 	}
+	s.SessionID, s.SliceID = id, sliceID(id, started)
+	s.StartTime, s.Date = started, dateStr(started)
+	if s.calendar == nil && t.calendarFactory != nil {
+		s.calendar, err = t.calendarFactory()
+	}
+	if err == nil && s.calendar != nil {
+		s.Date, err = s.calendar.date(started)
+	}
+	if err != nil {
+		t.calendarErr = err
+		return
+	}
+	t.currentSession = &s
 }
 
 // privateWindowLabel is the placeholder stored for a private browsing session.
@@ -542,7 +657,7 @@ func privateWindowLabel(exeName string) string {
 }
 
 func (t *Tracker) closeCurrentSession() {
-	t.closeCurrentSessionAt(time.Now())
+	t.closeCurrentSessionAt(t.clock())
 }
 
 // closeCurrentSessionAt ends the running session at end rather than at the wall
@@ -557,6 +672,9 @@ func (t *Tracker) closeCurrentSessionAt(end time.Time) {
 		// start must not drop the session entirely.
 		end = t.currentSession.StartTime
 	}
+	// Stored boundaries are wall clock, and a wall step must not leave the
+	// interval longer or shorter than the time that actually elapsed.
+	end = boundedEnd(t.currentSession.StartTime, end)
 	var slices []*storage.Session
 	if t.currentSession.calendar != nil {
 		var err error
@@ -572,11 +690,56 @@ func (t *Tracker) closeCurrentSessionAt(end time.Time) {
 	t.currentSession = nil
 }
 
+// reconcileWallSeconds decides how many seconds to bill for an interval whose
+// stored boundaries are wall clock but whose elapsed time may have come from
+// the monotonic clock. Windows steps the wall clock (typically just after
+// resume), and the two then disagree. Keep the stored boundaries for small
+// differences. A larger step between clock observations needs the same
+// elapsed-time bound as one seen by the clock guard.
+func reconcileWallSeconds(wallSeconds int64, elapsed time.Duration) int64 {
+	seconds := int64(elapsed / time.Second)
+	tolerance := int64(sessionClockTolerance / time.Second)
+	if wallSeconds-seconds > tolerance || seconds-wallSeconds > tolerance {
+		return seconds
+	}
+	return wallSeconds
+}
+
+// boundedEnd returns end as a wall-clock time, rebased on the monotonic
+// elapsed time when the wall clock moved implausibly far. Callers must bill
+// against the returned value, not the raw end.
+func boundedEnd(start, end time.Time) time.Time {
+	elapsed := end.Sub(start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	wallSeconds := end.Unix() - start.Unix()
+	if reconcileWallSeconds(wallSeconds, elapsed) != wallSeconds {
+		return start.Round(0).Add(elapsed)
+	}
+	return end.Round(0)
+}
+
+// sliceSeconds returns the whole seconds to bill for an interval whose end has
+// already been bounded, and false when it is shorter than a second. The value
+// is the wall-clock difference the stored boundaries will have, so storage
+// validation can never reject it.
+func sliceSeconds(start, end time.Time) (int, bool) {
+	if end.Sub(start) < time.Second {
+		return 0, false
+	}
+	return int(end.Unix() - start.Unix()), true
+}
+
 // splitSessionAtMidnight breaks a session into one slice per calendar day.
 // Every boundary is walked, not just the most recent, because a session can span
 // several days after a crash or a resume from sleep.
 func splitSessionAtMidnight(s *activeSession, now time.Time) []*storage.Session {
-	if s == nil || !now.After(s.StartTime) {
+	if s == nil {
+		return nil
+	}
+	now = boundedEnd(s.StartTime, now)
+	if !now.After(s.StartTime) {
 		return nil
 	}
 
@@ -588,7 +751,7 @@ func splitSessionAtMidnight(s *activeSession, now time.Time) []*storage.Session 
 		if !midnight.Before(now) {
 			break
 		}
-		if duration := int(midnight.Sub(cursor).Seconds()); duration >= 1 {
+		if duration, ok := sliceSeconds(cursor, midnight); ok {
 			out = append(out, &storage.Session{
 				SessionID: s.SessionID, SliceID: sliceID(s.SessionID, cursor), SiteName: s.SiteName, SiteKnown: s.SiteKnown, Generation: s.Generation,
 				AppName:      s.AppName,
@@ -605,7 +768,7 @@ func splitSessionAtMidnight(s *activeSession, now time.Time) []*storage.Session 
 		cursor = midnight
 	}
 
-	if duration := int(now.Sub(cursor).Seconds()); duration >= 1 {
+	if duration, ok := sliceSeconds(cursor, now); ok {
 		out = append(out, &storage.Session{
 			SessionID: s.SessionID, SliceID: sliceID(s.SessionID, cursor), SiteName: s.SiteName, SiteKnown: s.SiteKnown, Generation: s.Generation,
 			AppName:      s.AppName,
@@ -643,7 +806,8 @@ func (t *Tracker) rotateActiveSessionAtMidnight() {
 		return
 	}
 
-	now := time.Now()
+	start := t.currentSession.StartTime
+	now := boundedEnd(start, t.clock())
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	date := dateStr(midnight)
 	if t.currentSession.calendar != nil {
@@ -676,20 +840,25 @@ func (t *Tracker) rotateActiveSessionAtMidnight() {
 	}
 	t.pendingSessions = append(t.pendingSessions, slices...)
 
-	t.currentSession.StartTime = midnight
+	// Shift the live baseline to midnight while retaining its monotonic reading.
+	t.currentSession.StartTime = start.Add(midnight.Sub(start.Round(0)))
 	t.currentSession.SliceID = sliceID(t.currentSession.SessionID, midnight)
 	t.currentSession.Date = date
 
 }
 
-func (t *Tracker) flushCurrentSession() {
+func (t *Tracker) flushCurrentSession() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closeCurrentSession()
+	if t.calendarErr != nil {
+		return t.calendarErr
+	}
+	return nil
 }
 
-func (t *Tracker) flushPendingSessions() {
-	t.writeActiveSession(true)
+func (t *Tracker) flushPendingSessions() error {
+	return t.writeActiveSession(true)
 }
 
 func sliceID(sessionID string, start time.Time) string {
@@ -704,9 +873,11 @@ func sliceID(sessionID string, start time.Time) string {
 // refresh, which only want current data on disk; closing the session here
 // fragmented it, bumped open counts, and dropped the active_session row until
 // the next poll. Closing a session is stop's job.
-func (t *Tracker) flushForRead() {
-	t.flushPendingSessions()
-	t.persistActiveSession()
+func (t *Tracker) flushForRead() error {
+	if err := t.flushPendingSessions(); err != nil {
+		return t.flushPendingSessions()
+	}
+	return nil
 }
 
 func (t *Tracker) startIPCOnPort(listener net.Listener) {
@@ -736,9 +907,15 @@ func (t *Tracker) startIPCOnPort(listener net.Listener) {
 
 const maxIPCLineBytes = coreapi.MaxIPCBytes
 
+// ipcConnectionTimeout bounds each IPC read and write separately. The
+// controller runs requests inline and can spend longer than this persisting
+// tracking data, so one absolute connection deadline would drop the reply
+// after the command had already been applied.
+var ipcConnectionTimeout = 3 * time.Second
+
 func (t *Tracker) handleIPCConnection(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(ipcConnectionTimeout))
 	request, err := coreapi.ReadRequest(conn)
 	if err != nil {
 		return
@@ -747,5 +924,6 @@ func (t *Tracker) handleIPCConnection(conn net.Conn) {
 		return
 	}
 	response := t.SubmitRequest(request)
+	_ = conn.SetWriteDeadline(time.Now().Add(ipcConnectionTimeout))
 	_ = coreapi.WriteResponse(conn, response)
 }

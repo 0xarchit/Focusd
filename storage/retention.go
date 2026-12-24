@@ -1,11 +1,31 @@
 package storage
 
 import (
+	"fmt"
 	"log"
 )
 
+// RetentionHoldReason explains why automatic retention is paused, or returns
+// "" when pruning may proceed. The hold is set after a clock discontinuity and
+// stays until the user reviews the proposed cleanup; it is deliberately not
+// cleared automatically.
+func RetentionHoldReason() string {
+	state, err := GetClockState()
+	if err != nil {
+		return "clock state unreadable: " + err.Error()
+	}
+	if state.Incident != nil {
+		return fmt.Sprintf("clock incident %q is awaiting review", state.Incident.ID)
+	}
+	if state.RetentionHold {
+		return "history is held after a clock change"
+	}
+	return ""
+}
+
 func EnforceRetention() {
-	if RetentionHeld() {
+	if reason := RetentionHoldReason(); reason != "" {
+		log.Printf("INFO: retention skipped: %s", reason)
 		return
 	}
 	days, err := resolveRetentionDays()
@@ -31,20 +51,22 @@ func EnforceRetention() {
 	}
 	defer tx.Rollback()
 	state, _, err := readRetentionClock(tx)
-	if err != nil || state.Incident != nil || state.RetentionHold {
+	if err != nil {
+		log.Printf("WARN: retention skipped, clock state unreadable: %v", err)
+		return
+	}
+	if state.Incident != nil {
+		log.Printf("INFO: retention skipped: clock incident %q is awaiting review", state.Incident.ID)
+		return
+	}
+	if state.RetentionHold {
+		log.Printf("INFO: retention skipped: history is held after a clock change; review cleanup to resume")
 		return
 	}
 
-	queries := []string{
-		"DELETE FROM sessions WHERE date < ?",
-		"DELETE FROM apps_daily WHERE date < ?",
-		"DELETE FROM browsing_daily WHERE date < ?",
-	}
-	for _, q := range queries {
-		if _, err := tx.Exec(q, cutoff); err != nil {
-			log.Printf("WARN: EnforceRetention exec: %v", err)
-			return
-		}
+	if err := pruneRetention(tx, cutoff); err != nil {
+		log.Printf("WARN: EnforceRetention exec: %v", err)
+		return
 	}
 
 	if err := tx.Commit(); err != nil {

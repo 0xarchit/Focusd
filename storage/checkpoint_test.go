@@ -1,10 +1,13 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -229,5 +232,151 @@ func TestTrackingBackupIsConsistentAndPreservesSource(t *testing.T) {
 	}
 	if backupCount != 1 || sourceCount != 1 {
 		t.Errorf("backup/source rows = %d/%d; want 1/1", backupCount, sourceCount)
+	}
+}
+
+// TestWriteCheckpointReportsRejectedSlice pins the typed validation error the
+// tracker uses to quarantine a permanently invalid interval: it must carry the
+// slice and the full details for the log.
+func TestWriteCheckpointReportsRejectedSlice(t *testing.T) {
+	setupStorageEnv(t)
+
+	start := time.Now().Add(-time.Hour).Truncate(time.Second)
+	session := checkpointSession("mismatched-slice", start)
+	session.DurationSecs = 30
+
+	err := WriteCheckpoint([]*Session{session}, nil)
+	var invalid *InvalidSessionError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("error = %v; want an InvalidSessionError", err)
+	}
+	if invalid.Slice.SessionID != session.SessionID || invalid.Slice.AppName != "Editor" || invalid.Slice.DurationSecs != 30 {
+		t.Errorf("reported slice = %+v; want the rejected one", invalid.Slice)
+	}
+	for _, want := range []string{"completed duration does not match its boundaries", "Editor", "start=", "end=", "duration=30s", session.Date} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error text %q does not contain %q", err, want)
+		}
+	}
+
+	// A generation change stays transient: it is not a malformed slice.
+	if err := SetConfig(dataGenerationKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteCheckpoint([]*Session{checkpointSession("stale", start)}, nil); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("stale generation error = %v; want the retryable sentinel", err)
+	}
+}
+
+// TestWriteCheckpointRetriesBusyWriter verifies the real transaction retries
+// after a competing writer releases its lock.
+func TestWriteCheckpointRetriesBusyWriter(t *testing.T) {
+	dir := setupStorageEnv(t)
+	path := filepath.Join(dir, "focusd", "focusd.db")
+
+	second, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	second.SetMaxOpenConns(1)
+	ctx := context.Background()
+	conn, err := second.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `INSERT INTO config (key, value, updated_at) VALUES ('busy_probe', '1', 0) ON CONFLICT(key) DO UPDATE SET value = '2'`); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now().Add(-time.Hour).Truncate(time.Second)
+	original := checkpointAttempt
+	t.Cleanup(func() { checkpointAttempt = original })
+	attempts := 0
+	checkpointAttempt = func(sessions []*Session, active *ActiveSessionRecord) error {
+		attempts++
+		err := original(sessions, active)
+		if attempts == 1 {
+			if !isBusyError(err) {
+				t.Fatalf("first checkpoint under the writer lock = %v; want SQLITE_BUSY", err)
+			}
+			if _, commitErr := conn.ExecContext(ctx, `COMMIT`); commitErr != nil {
+				t.Fatal(commitErr)
+			}
+			committed = true
+		}
+		return err
+	}
+	if err := WriteCheckpoint([]*Session{checkpointSession("busy-snapshot", start)}, nil); err != nil {
+		t.Fatalf("WriteCheckpoint after a busy writer: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("checkpoint attempts = %d; want the conflict and one retry", attempts)
+	}
+
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&count); err != nil || count != 1 {
+		t.Errorf("stored rows = %d, err = %v; want the retried slice exactly once", count, err)
+	}
+}
+
+func TestRejectedIntervalsFollowRetentionAndBackedUpWipe(t *testing.T) {
+	setupStorageEnv(t)
+	old := checkpointSession("old-rejected", time.Date(2026, time.June, 25, 12, 0, 0, 0, time.Local))
+	recent := checkpointSession("recent-rejected", old.StartTime.AddDate(0, 0, 1))
+	for _, interval := range []*Session{old, recent} {
+		if err := SaveRejectedInterval(&InvalidSessionError{Slice: *interval, Reason: "invalid interval"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	preview, err := retentionRows(tx, recent.Date, recent.Date)
+	if err != nil || preview.Rows != 1 || preview.Oldest != old.Date || preview.Newest != old.Date {
+		t.Fatalf("unexpected retention preview for rejected intervals: %+v, %v", preview, err)
+	}
+	if err := pruneRetention(tx, recent.Date); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := ResetTrackingData("wipe-rejected", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	err = db.QueryRow(`SELECT count(*) FROM config WHERE key GLOB 'rejected_interval:*'`).Scan(&count)
+	if err != nil || count != 0 {
+		t.Fatalf("rejected intervals survived wipe in live DB: %d, %v", count, err)
+	}
+	backup, err := sql.Open("sqlite", readOnlyURI(result.BackupPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	var raw string
+	err = backup.QueryRow(`SELECT value FROM config WHERE key GLOB 'rejected_interval:*'`).Scan(&raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archived InvalidSessionError
+	if err := json.Unmarshal([]byte(raw), &archived); err != nil || archived.Slice.SessionID != recent.SessionID {
+		t.Fatalf("archived interval in recovery copy = %+v, %v", archived, err)
 	}
 }

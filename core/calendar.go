@@ -65,7 +65,7 @@ func splitSessionWithCalendar(s *activeSession, end time.Time, calendar *session
 		if boundary.Before(end) {
 			until = boundary
 		}
-		if duration := int(until.Sub(cursor).Seconds()); duration >= 1 {
+		if duration, ok := sliceSeconds(cursor, until); ok {
 			out = append(out, &storage.Session{SessionID: s.SessionID, SliceID: sliceID(s.SessionID, cursor), SiteName: s.SiteName, SiteKnown: s.SiteKnown, Generation: s.Generation, AppName: s.AppName, ExeName: s.ExeName, ExePath: s.ExePath, AppID: s.AppID, WindowTitle: s.WindowTitle, StartTime: cursor, EndTime: until, DurationSecs: duration, Date: date})
 		}
 		cursor = until

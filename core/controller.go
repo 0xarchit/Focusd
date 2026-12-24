@@ -44,6 +44,7 @@ type daemonStatus struct {
 	ManualPaused  bool               `json:"manual_paused"`
 	Shutdown      bool               `json:"shutdown"`
 	Error         string             `json:"error,omitempty"`
+	Warning       string             `json:"warning,omitempty"`
 	ExePath       string             `json:"exe_path,omitempty"`
 	PID           int                `json:"pid,omitempty"`
 }
@@ -65,6 +66,7 @@ type daemonController struct {
 	pendingStop      bool
 	guarded          bool
 	needsRecovery    bool
+	startupRecovery  bool
 	fault            string
 	sample           system.ClockSample
 	statusMu         sync.RWMutex
@@ -107,6 +109,21 @@ func (t *Tracker) startControlled() error {
 	defer coreapi.RemoveEndpoint(generation)
 	t.ipcDone = make(chan struct{})
 	go t.startIPCOnPort(listener)
+	updateNoticePending := system.HasUpdateTrackingNotice()
+	updateNoticeRemovalLogged := false
+	clearUpdateNotice := func() {
+		if updateNoticePending && c.status.Error == "" {
+			if err := system.ClearUpdateTrackingNotice(); err != nil {
+				if !updateNoticeRemovalLogged {
+					log.Printf("WARN: could not clear update tracking notice: %v", err)
+					updateNoticeRemovalLogged = true
+				}
+				return
+			}
+			updateNoticePending = false
+		}
+	}
+	clearUpdateNotice()
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -131,14 +148,18 @@ func (t *Tracker) startControlled() error {
 			if !c.guarded {
 				c.observe(false)
 				if !c.guarded {
-					t.flushCurrentSession()
+					if err := t.flushCurrentSession(); err != nil {
+						log.Printf("ERROR: close active session on shutdown: %v", err)
+					}
 				}
 			}
 			t.mu.Lock()
 			hasWork := t.currentSession != nil || len(t.pendingSessions) > 0
 			t.mu.Unlock()
 			if hasWork && !c.needsRecovery {
-				t.flushPendingSessions()
+				if err := t.flushPendingSessions(); err != nil {
+					log.Printf("ERROR: save tracked activity on shutdown: %v", err)
+				}
 			}
 			if err := c.guard.Persist(); err != nil {
 				log.Printf("ERROR: save clock checkpoint: %v", err)
@@ -161,6 +182,7 @@ func (t *Tracker) startControlled() error {
 			}
 			c.pruneClients()
 			c.refreshStatus()
+			clearUpdateNotice()
 		case <-pollTicker.C:
 			if c.busy || c.guarded {
 				continue
@@ -170,8 +192,8 @@ func (t *Tracker) startControlled() error {
 				continue
 			}
 			if storage.IsPaused() {
-				t.flushCurrentSession()
-				t.flushPendingSessions()
+				_ = t.flushCurrentSession()
+				_ = t.flushPendingSessions()
 				c.reminders.setPresent(time.Now(), false)
 				continue
 			}
@@ -183,12 +205,12 @@ func (t *Tracker) startControlled() error {
 			if c.checkCalendarFault() {
 				continue
 			}
-			t.writeActiveSession(force)
+			_ = t.writeActiveSession(force)
 		case <-persistTicker.C:
 			if !c.busy && !c.guarded {
 				c.observe(false)
 				if !c.guarded {
-					t.flushForRead()
+					_ = t.flushForRead()
 				}
 			}
 		case <-retentionTicker.C:
@@ -246,6 +268,19 @@ func (t *Tracker) SubmitRequest(request coreapi.Request) coreapi.Response {
 	}
 }
 
+// rejectedIntervalWarning follows the recovery records across daemon restarts,
+// wipes, and retention cleanup.
+func rejectedIntervalWarning() string {
+	count, err := storage.RejectedIntervalCount()
+	if err != nil {
+		return fmt.Sprintf("could not check tracking intervals saved for recovery: %v", err)
+	}
+	if count == 0 {
+		return ""
+	}
+	return fmt.Sprintf("tracking intervals saved for recovery and excluded from totals: %d", count)
+}
+
 func (c *daemonController) refreshStatus() {
 	c.statusMu.Lock()
 	defer c.statusMu.Unlock()
@@ -254,15 +289,13 @@ func (c *daemonController) refreshStatus() {
 	c.status.ActiveClients = len(c.clients)
 	if !c.busy {
 		c.status.ManualPaused = storage.IsPaused()
+		c.status.Warning = rejectedIntervalWarning()
 	}
 	c.status.Error = c.fault
-	if c.status.Error == "" {
-		c.tracker.mu.Lock()
-		writeErr := c.tracker.sessionWriteErr
-		c.tracker.mu.Unlock()
-		if writeErr != nil {
-			c.status.Error = fmt.Sprintf("save tracked activity: %v", writeErr)
-		}
+	c.tracker.mu.Lock()
+	defer c.tracker.mu.Unlock()
+	if c.status.Error == "" && c.tracker.sessionWriteErr != nil {
+		c.status.Error = fmt.Sprintf("save tracked activity: %v", c.tracker.sessionWriteErr)
 	}
 }
 func (c *daemonController) data(clientID string) json.RawMessage {
@@ -277,6 +310,9 @@ func (c *daemonController) data(clientID string) json.RawMessage {
 	return data
 }
 func (c *daemonController) observe(startup bool) {
+	if startup && c.needsRecovery {
+		c.startupRecovery = true
+	}
 	reader := c.readClockSample
 	if reader == nil {
 		reader = system.ReadClockSample
@@ -285,6 +321,24 @@ func (c *daemonController) observe(startup bool) {
 	if err != nil {
 		c.enterGuard(ClockEvent{}, err)
 		return
+	}
+	if c.startupRecovery {
+		if sample.WallUTC.IsZero() {
+			c.enterGuard(ClockEvent{}, fmt.Errorf("empty system clock sample"))
+			return
+		}
+		// Recover before publishing the new clock baseline. If recovery
+		// fails, the previous accepted clock remains available on retry.
+		bound := sample.WallUTC
+		if accepted := c.guard.State().Accepted; accepted != nil && accepted.WallUTC.After(bound) {
+			bound = accepted.WallUTC
+		}
+		if err := c.tracker.recoverOrphanedSessionAt(bound); err != nil {
+			c.enterGuard(ClockEvent{}, err)
+			return
+		}
+		c.startupRecovery = false
+		c.needsRecovery = false
 	}
 	event, err := c.guard.Observe(sample, startup)
 	if err != nil {
@@ -298,15 +352,28 @@ func (c *daemonController) observe(startup bool) {
 		}
 		c.needsRecovery = false
 	}
-	if event.Slept || event.ZoneChanged || event.Discontinuity {
+	if event.Slept || event.ZoneChanged || event.Discontinuity || event.Adjusted {
+		resume := event.Adjusted && !storage.IsPaused()
 		c.tracker.mu.Lock()
+		previous := c.tracker.currentSession
 		c.tracker.closeCurrentSessionAt(event.LastSafe)
+		if resume && previous != nil && c.tracker.calendarErr == nil {
+			// Keep the foreground observation until the next poll. A new
+			// identity avoids a duplicate slice if the clock moved back.
+			started := sample.ObservedAt
+			if started.IsZero() {
+				started = sample.WallUTC.Local()
+			}
+			c.tracker.startSession(*previous, started)
+		}
 		c.tracker.mu.Unlock()
 		if c.checkCalendarFault() {
 			return
 		}
-		c.tracker.flushPendingSessions()
-		c.reminders.setPresent(time.Now(), false)
+		_ = c.tracker.flushPendingSessions()
+		if !resume {
+			c.reminders.setPresent(time.Now(), false)
+		}
 	}
 	c.sample = sample
 	c.fault = ""
@@ -361,7 +428,7 @@ func (c *daemonController) enterGuard(event ClockEvent, err error) {
 	hasPending := len(c.tracker.pendingSessions) > 0
 	c.tracker.mu.Unlock()
 	if hasPending && !c.needsRecovery {
-		c.tracker.flushPendingSessions()
+		_ = c.tracker.flushPendingSessions()
 	}
 	c.guarded = true
 	c.reminders.setPresent(time.Now(), false)
@@ -476,6 +543,8 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 		return response
 	}
 	if c.busy {
+		// The reset owns the writer and its outcome stays with this controller.
+		// A caller may retry stop after it finishes.
 		response.State = "busy"
 		response.Error = "tracking database operation is running"
 		return response
@@ -500,20 +569,42 @@ func (c *daemonController) handle(request coreapi.Request) coreapi.Response {
 		}
 	case "flush":
 		c.observe(false)
-		if !c.guarded {
-			c.tracker.flushForRead()
+		if c.guarded {
+			response.State = "guarded"
+			response.Error = "tracking is paused while the system clock is unverified; nothing was flushed"
+			break
+		}
+		if err := c.tracker.flushForRead(); err != nil {
+			response.State = "failed"
+			response.Error = fmt.Sprintf("save tracked activity: %v", err)
+			break
 		}
 		response.OK = true
 	case "stop":
 		if !c.guarded {
 			c.observe(false)
 			if !c.guarded {
-				c.tracker.flushCurrentSession()
+				if err := c.tracker.flushCurrentSession(); err != nil {
+					response.Error = fmt.Sprintf("save tracked activity: %v", err)
+				}
 			}
 		}
 		if !c.needsRecovery {
-			c.tracker.flushPendingSessions()
+			if err := c.tracker.flushPendingSessions(); err != nil && response.Error == "" {
+				response.Error = fmt.Sprintf("save tracked activity: %v", err)
+			}
 		}
+		switch {
+		case c.guarded:
+			response.State = "guarded"
+			if response.Error == "" {
+				response.Error = "stopping while the system clock is unverified; unsaved activity may be lost"
+			}
+		case response.Error != "":
+			response.State = "failed"
+		}
+		// OK acknowledges that shutdown was scheduled. Persistence warnings
+		// are separate so older updaters can still wait for exit and proceed.
 		response.OK = true
 		c.pendingStop = true
 	case "clock-resolve":
@@ -598,9 +689,17 @@ func (c *daemonController) requestReset(request coreapi.Request, response coreap
 		response.Error = "clock changed after reset confirmation; review again"
 		return response
 	}
-	if !c.guarded {
-		c.tracker.flushCurrentSession()
-		c.tracker.flushPendingSessions()
+	// The backup only includes committed activity. Do not start the reset
+	// worker while the current interval or pending sessions are unsaved.
+	if err := c.tracker.flushCurrentSession(); err != nil {
+		response.State = "failed"
+		response.Error = fmt.Sprintf("close current activity before backup: %v", err)
+		return response
+	}
+	if err := c.tracker.flushPendingSessions(); err != nil {
+		response.State = "failed"
+		response.Error = fmt.Sprintf("save tracked activity before backup: %v", err)
+		return response
 	}
 	c.busy = true
 	operation := request.RequestID

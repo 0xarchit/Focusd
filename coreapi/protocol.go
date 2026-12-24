@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -47,6 +48,17 @@ type Response struct {
 	Data        json.RawMessage `json:"data,omitempty"`
 }
 
+// TrackingWarning reads the optional warning in a daemon status payload.
+func (r Response) TrackingWarning() string {
+	var status struct {
+		Warning string `json:"warning"`
+	}
+	if json.Unmarshal(r.Data, &status) != nil {
+		return ""
+	}
+	return status.Warning
+}
+
 type RPCError struct {
 	Response Response
 }
@@ -56,6 +68,28 @@ func (e *RPCError) Error() string {
 		return e.Response.Error
 	}
 	return "daemon rejected the request"
+}
+
+// StopWarning reports a persistence warning from an acknowledged stop.
+// Older daemons sent guarded and failed warnings as RPC errors.
+func (r Response) StopWarning(err error) string {
+	if err != nil && StopAccepted(err) {
+		return err.Error()
+	}
+	if r.State == "guarded" || r.State == "failed" {
+		return r.Error
+	}
+	return r.TrackingWarning()
+}
+
+// StopAccepted reports whether Call acknowledged a stop request, including
+// legacy guarded and failed replies that still scheduled shutdown.
+func StopAccepted(err error) bool {
+	if err == nil {
+		return true
+	}
+	var rpcErr *RPCError
+	return errors.As(err, &rpcErr) && (rpcErr.Response.State == "guarded" || rpcErr.Response.State == "failed")
 }
 
 // ReadRequest accepts one bounded JSON envelope. The caller owns connection deadlines.

@@ -117,7 +117,7 @@ func (m *Model) handleSettingsKey(key string) (Model, tea.Cmd) {
 		switch m.settingsSelected {
 		case 0:
 			if m.daemonActive {
-				return *m, stopDaemonCmd()
+				return *m, m.rpcCmd(coreapi.Request{Command: "stop", Generation: m.daemonGeneration})
 			}
 			clientID := m.clientID
 			return *m, func() tea.Msg {
@@ -269,7 +269,14 @@ func (m *Model) renderSettings(width, height int) string {
 		"",
 		"DATA",
 		m.settingRow(5, m.settingsSelected, "Data retention", func() string {
-			days := storage.GetRetentionDays()
+			days, err := storage.ConfiguredRetentionDays()
+			if err != nil {
+				value := redStyle.Render("Invalid (cleanup paused)")
+				if m.settingsSelected == 5 {
+					return value + " " + buttonText("Cycle Preset")
+				}
+				return value
+			}
 			if m.settingsSelected == 5 {
 				return cyanStyle.Render(fmt.Sprintf("[ ← %d days → ]", days)) + " " + buttonText("Cycle Preset")
 			}

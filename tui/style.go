@@ -263,3 +263,18 @@ func takeCells(s string, limit int) (string, bool) {
 	}
 	return sb.String(), false
 }
+
+// tailCells returns the trailing part of s that fits in limit display cells.
+// Input fields use it so a value longer than the field scrolls and the newest
+// characters stay visible while typing.
+func tailCells(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	for offset := range s {
+		if lipgloss.Width(s[offset:]) <= limit {
+			return s[offset:]
+		}
+	}
+	return ""
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
@@ -32,12 +33,22 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 	}
 	key := "reset_result:" + requestID
 	result := ResetResult{}
+	commitStarted := false
 	if withBackup {
 		path, err := BackupTrackingDatabase()
 		if err != nil {
 			return result, err
 		}
 		result.BackupPath = path
+		defer func() {
+			// Keep the snapshot when the wipe committed or its outcome
+			// is unclear. A known abort can discard its own copy.
+			if !commitStarted {
+				if err := removeBackup(path); err != nil {
+					log.Printf("WARN: could not remove unused reset backup: %v", err)
+				}
+			}
+		}()
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -60,6 +71,9 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 			return result, err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM config WHERE key GLOB 'rejected_interval:*'`); err != nil {
+		return result, err
+	}
 	// A nonempty inactive state prevents lazy import of leftover pomodoro.json.
 	if err := setConfigTx(tx, "pomodoro_state", `{"active":false,"duration_minutes":25,"notified":false}`); err != nil {
 		return result, err
@@ -74,6 +88,7 @@ func ResetTrackingData(requestID string, withBackup bool) (ResetResult, error) {
 	if err := setConfigTx(tx, key, string(encoded)); err != nil {
 		return result, err
 	}
+	commitStarted = true
 	if err := tx.Commit(); err != nil {
 		return result, err
 	}

@@ -289,10 +289,14 @@ var (
 	stageInstallerZIP = func(reader io.Reader, expected string, limit int64) (updateStage, error) {
 		return system.StageVerifiedInstallerZIP(reader, expected, limit)
 	}
-	prepareForUpdate = prepareUpdateProcesses
-	updateRPC        = coreapi.Call
-	updateEndpoint   = coreapi.ReadEndpoint
-	updateCount      = system.CountInstancesInDirChecked
+	prepareForUpdate  = prepareUpdateProcesses
+	updateRPC         = coreapi.Call
+	updateProbe       = coreapi.CallWithTimeout
+	updateEndpoint    = coreapi.ReadEndpoint
+	updateCount       = system.CountInstancesInDirChecked
+	updateStartDaemon = system.StartUpdateDaemon
+	updateNow         = time.Now
+	updateWait        = time.Sleep
 )
 
 func performUpdate(version string) error {
@@ -330,48 +334,47 @@ func performUpdate(version string) error {
 	if err != nil {
 		if restart != nil {
 			if restartErr := restart(); restartErr != nil {
-				return fmt.Errorf("update preparation failed: %v; daemon restart failed: %w", err, restartErr)
+				return errors.Join(err, restartErr)
 			}
 		}
 		return err
 	}
+	if restart != nil {
+		if err := system.RecordUpdateTrackingNotice(); err != nil {
+			return errors.Join(fmt.Errorf("save update tracking notice: %w", err), restart())
+		}
+	}
 	ui.PrintStatus("Installing...", "", false)
 	if err := stage.Launch(); err != nil {
+		launchErr := fmt.Errorf("failed to start installer: %w", err)
 		if restart != nil {
 			if restartErr := restart(); restartErr != nil {
-				return fmt.Errorf("installer launch failed: %v; daemon restart failed: %w", err, restartErr)
+				return errors.Join(launchErr, restartErr)
 			}
+			return errors.Join(launchErr, system.ClearUpdateTrackingNotice())
 		}
-		return fmt.Errorf("failed to start installer: %w", err)
+		return launchErr
 	}
 
-	ui.PrintOK("Installer started silently. focusd will now close to complete the update.")
+	ui.PrintOK("Installer started silently. Focusd will now close. Run 'focusd status' after setup to check tracking.")
 	return nil
 }
 
 func prepareUpdateProcesses() (func() error, error) {
 	endpoint, err := updateEndpoint()
 	if os.IsNotExist(err) {
-		siblingDirectory, dirErr := daemonDirectory()
-		if dirErr != nil {
-			return nil, dirErr
-		}
-		for _, directory := range []string{siblingDirectory, system.GetInstallDir()} {
-			if directory == "" {
-				continue
-			}
-			count, countErr := updateCount(system.DaemonProcessName, directory)
-			if countErr != nil || count > 0 {
-				return nil, fmt.Errorf("cannot verify running daemon before update: %v", countErr)
-			}
-		}
-		return nil, nil
+		return nil, verifyNoUpdateDaemon("")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read daemon identity: %w", err)
 	}
 	request := coreapi.Request{Command: "shutdown-clients", Generation: endpoint.Generation}
 	if _, err := updateRPC(request); err != nil {
+		if errors.Is(err, coreapi.ErrDaemonStopped) || os.IsNotExist(err) {
+			if _, err := updateEndpoint(); os.IsNotExist(err) {
+				return nil, verifyNoUpdateDaemon(filepath.Dir(endpoint.ExePath))
+			}
+		}
 		return nil, fmt.Errorf("request terminal cleanup: %w", err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -394,23 +397,44 @@ func prepareUpdateProcesses() (func() error, error) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if _, err := updateRPC(coreapi.Request{Command: "stop", Generation: endpoint.Generation}); err != nil {
-		return nil, fmt.Errorf("stop daemon before update: %w", err)
+	stop, stopErr := updateRPC(coreapi.Request{Command: "stop", Generation: endpoint.Generation})
+	var uncertain *coreapi.IPCOutcomeError
+	if !coreapi.StopAccepted(stopErr) && !errors.As(stopErr, &uncertain) {
+		return nil, fmt.Errorf("stop daemon before update: %w", stopErr)
 	}
-	restart := func() error { return system.StartUpdateDaemon(endpoint.ExePath) }
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		count, err := updateCount(system.DaemonProcessName, filepath.Dir(endpoint.ExePath))
-		if err != nil {
-			return restart, fmt.Errorf("verify daemon shutdown: %w", err)
-		}
-		if count == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("daemon has not exited; update cancelled")
-		}
-		time.Sleep(100 * time.Millisecond)
+
+	// A stop can outlive preparation even if the IPC reply was lost.
+	// If installation aborts, wait for shutdown before restoring tracking.
+	control := shutdownControl{endpoint: updateEndpoint, probe: updateProbe, count: updateCount, now: updateNow, wait: updateWait, start: updateStartDaemon}
+	restart := func() error { return control.restoreTracking(endpoint.ExePath) }
+	if !coreapi.StopAccepted(stopErr) {
+		return restart, fmt.Errorf("stop daemon before update: %w", stopErr)
+	}
+	if warning := stop.StopWarning(stopErr); warning != "" {
+		ui.PrintWarn("Focusd accepted shutdown with a tracking warning: " + warning)
+	}
+	if err := control.waitForExit(filepath.Dir(endpoint.ExePath), false, 3*time.Second); err != nil {
+		return restart, fmt.Errorf("verify daemon shutdown: %w", err)
 	}
 	return restart, nil
+}
+
+func verifyNoUpdateDaemon(previousDirectory string) error {
+	siblingDirectory, err := daemonDirectory()
+	if err != nil {
+		return err
+	}
+	for _, directory := range []string{siblingDirectory, system.GetInstallDir(), previousDirectory} {
+		if directory == "" {
+			continue
+		}
+		count, err := updateCount(system.DaemonProcessName, directory)
+		if err != nil {
+			return fmt.Errorf("verify daemon before update: %w", err)
+		}
+		if count > 0 {
+			return fmt.Errorf("cannot verify shutdown of running Focusd daemon in %s", directory)
+		}
+	}
+	return nil
 }

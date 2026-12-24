@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -12,6 +13,73 @@ import (
 const dataGenerationKey = "data_generation"
 
 var ErrStaleGeneration = errors.New("tracking data generation changed")
+
+// InvalidSessionError reports a completed interval that validation rejected.
+// Retrying it can never succeed, so callers quarantine just this slice instead
+// of blocking every later checkpoint.
+type InvalidSessionError struct {
+	Slice  Session
+	Reason string
+}
+
+func (e *InvalidSessionError) Error() string {
+	s := e.Slice
+	return fmt.Sprintf("%s: app=%q exe=%q start=%s end=%s duration=%ds date=%s",
+		e.Reason, s.AppName, s.ExeName,
+		s.StartTime.Format(time.RFC3339Nano), s.EndTime.Format(time.RFC3339Nano),
+		s.DurationSecs, s.Date)
+}
+
+func invalidSession(s *Session, reason string) error {
+	e := &InvalidSessionError{Reason: reason}
+	if s != nil {
+		e.Slice = *s
+	}
+	return e
+}
+
+// SaveRejectedInterval preserves an interval that cannot be counted. Like
+// ordinary checkpoints, it must belong to the current tracking generation.
+func SaveRejectedInterval(rejection *InvalidSessionError) error {
+	return withBusyRetry(func() error {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := archiveRejectedInterval(tx, rejection); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func archiveRejectedInterval(tx *sql.Tx, rejection *InvalidSessionError) error {
+	generation, err := dataGeneration(tx)
+	if err != nil {
+		return err
+	}
+	if rejection.Slice.Generation != generation {
+		return ErrStaleGeneration
+	}
+	payload, err := json.Marshal(rejection)
+	if err != nil {
+		return err
+	}
+	id, err := backupID()
+	if err != nil {
+		return err
+	}
+	day := rejection.Slice.StartTime.Local().Format(time.DateOnly)
+	return setConfigTx(tx, "rejected_interval:"+day+":"+id, string(payload))
+}
+
+// RejectedIntervalCount reports archived intervals still retained locally.
+func RejectedIntervalCount() (int, error) {
+	var count int
+	err := db.QueryRow(`SELECT count(*) FROM config WHERE key GLOB 'rejected_interval:*'`).Scan(&count)
+	return count, err
+}
 
 // GetDataGeneration returns the epoch that owns newly collected intervals.
 func GetDataGeneration() (uint64, error) {
@@ -45,7 +113,22 @@ func sessionSliceID(s *Session) string {
 }
 
 // WriteCheckpoint commits completed intervals and the active row together.
+//
+// A deferred transaction reads the data generation before it writes, so a
+// concurrent writer can make the read snapshot stale and SQLite answers
+// SQLITE_BUSY_SNAPSHOT (517), which busy_timeout does not retry. The whole
+// transaction is idempotent (inserts use ON CONFLICT DO NOTHING), so a busy
+// error is retried with the shared budget.
 func WriteCheckpoint(sessions []*Session, active *ActiveSessionRecord) error {
+	return withBusyRetry(func() error {
+		return checkpointAttempt(sessions, active)
+	})
+}
+
+// checkpointAttempt lets tests release a competing writer after an actual failed attempt.
+var checkpointAttempt = writeCheckpoint
+
+func writeCheckpoint(sessions []*Session, active *ActiveSessionRecord) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -69,7 +152,7 @@ func WriteCheckpoint(sessions []*Session, active *ActiveSessionRecord) error {
 
 func insertSessionWithDaily(tx *sql.Tx, s *Session, legacySite string) error {
 	if s == nil {
-		return errors.New("nil completed session")
+		return invalidSession(nil, "nil completed session")
 	}
 	generation, err := dataGeneration(tx)
 	if err != nil {
@@ -79,15 +162,15 @@ func insertSessionWithDaily(tx *sql.Tx, s *Session, legacySite string) error {
 		return ErrStaleGeneration
 	}
 	if s.DurationSecs < 0 || (!s.EndTime.IsZero() && s.EndTime.Before(s.StartTime)) {
-		return errors.New("invalid completed session interval")
+		return invalidSession(s, "invalid completed session interval")
 	}
 	if s.Generation > math.MaxInt64 {
-		return errors.New("tracking data generation overflow")
+		return invalidSession(s, "tracking data generation overflow")
 	}
 	if !s.EndTime.IsZero() {
 		boundarySeconds := s.EndTime.Unix() - s.StartTime.Unix()
 		if delta := int64(s.DurationSecs) - boundarySeconds; delta < -1 || delta > 1 {
-			return errors.New("completed duration does not match its boundaries")
+			return invalidSession(s, "completed duration does not match its boundaries")
 		}
 	}
 	site := legacySite

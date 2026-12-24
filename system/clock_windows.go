@@ -22,6 +22,8 @@ var (
 
 // ClockSample keeps wall time separate from boot-scoped elapsed clocks (100 ns ticks).
 type ClockSample struct {
+	// ObservedAt is the original time.Now reading, including monotonic time.
+	ObservedAt     time.Time
 	WallUTC        time.Time
 	InterruptTicks uint64
 	UnbiasedTicks  uint64
@@ -56,7 +58,7 @@ func ReadClockSample() (ClockSample, error) {
 	if err != nil {
 		return ClockSample{}, err
 	}
-	wall := time.Now().UTC()
+	wall := time.Now()
 	unbiased, err := readUnbiasedTicks()
 	if err != nil {
 		return ClockSample{}, err
@@ -72,14 +74,14 @@ func ReadClockSample() (ClockSample, error) {
 	if err != nil {
 		return ClockSample{}, err
 	}
-	local, err := localTimeInZone(wall, &zone)
+	local, err := localTimeInZone(wall.UTC(), &zone)
 	if err != nil {
 		return ClockSample{}, err
 	}
 	_, offset := local.Zone()
 	bootID, _ := readBootID()
 	return ClockSample{
-		WallUTC: wall, InterruptTicks: first + (last-first)/2,
+		ObservedAt: wall, WallUTC: wall.UTC(), InterruptTicks: first + (last-first)/2,
 		UnbiasedTicks: unbiased, BootID: bootID,
 		ZoneKey: syscall.UTF16ToString(zone.TimeZoneKeyName[:]), OffsetSeconds: offset,
 	}, nil

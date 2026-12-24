@@ -73,6 +73,9 @@ func TestClockSampleReadOnlyObservation(t *testing.T) {
 	if first.WallUTC.IsZero() || first.InterruptTicks == 0 || second.InterruptTicks < first.InterruptTicks || second.UnbiasedTicks < first.UnbiasedTicks {
 		t.Fatalf("invalid clock samples: %+v then %+v", first, second)
 	}
+	if !first.ObservedAt.Equal(first.WallUTC) || first.ObservedAt == first.ObservedAt.Round(0) {
+		t.Fatalf("sample lost its monotonic wall reading: %+v", first)
+	}
 	if first.BootID != second.BootID {
 		t.Errorf("boot ID changed without restart: %q -> %q", first.BootID, second.BootID)
 	}

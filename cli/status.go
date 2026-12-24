@@ -6,6 +6,7 @@ import (
 	"focusd/core"
 	"focusd/coreapi"
 	"focusd/storage"
+	"focusd/system"
 	"focusd/ui"
 	"os"
 	"time"
@@ -21,14 +22,20 @@ func runStatus() {
 	response, stateErr := coreapi.Call(coreapi.Request{Command: "status"})
 	isRunning := stateErr == nil && response.OK
 	var daemon struct {
-		Error string `json:"error"`
+		Error   string `json:"error"`
+		Warning string `json:"warning"`
 	}
+	var flushWarning string
 	if isRunning {
 		stateErr = json.Unmarshal(response.Data, &daemon)
-		coreapi.SendIPCCmd("flush")
+		flushWarning = daemonFlushWarning()
 	}
-	if _, err := coreapi.ReadEndpoint(); os.IsNotExist(err) {
-		stateErr = nil
+	// Discovery may now describe a replacement daemon. Only absence
+	// confirms that the failed status request should be shown as stopped.
+	if !isRunning {
+		if _, err := coreapi.ReadEndpoint(); os.IsNotExist(err) {
+			stateErr = nil
+		}
 	}
 
 	// Finish an expired timer only while this user's daemon is stopped: a
@@ -49,16 +56,16 @@ func runStatus() {
 		fmt.Println("  Run 'focusd start' to start tracking")
 	}
 
-	if storage.IsPaused() {
-		ui.PrintWarn("Tracking: PAUSED")
-	} else if daemon.Error != "" {
-		ui.PrintWarn(fmt.Sprintf("Tracking: TEMPORARILY UNAVAILABLE (%s)", daemon.Error))
-	} else if stateErr != nil {
-		ui.PrintWarn("Tracking: UNKNOWN (daemon state unavailable)")
-	} else if isRunning {
-		ui.PrintOK("Tracking: ACTIVE")
-	} else {
-		ui.PrintInfo("Tracking: INACTIVE (daemon not running)")
+	printTrackingState(storage.IsPaused(), isRunning, stateErr, daemon.Error)
+
+	if (!isRunning || daemon.Error != "") && system.HasUpdateTrackingNotice() {
+		ui.PrintWarn("Tracking was stopped for an update. If setup has finished and the daemon is stopped, run 'focusd start'.")
+	}
+	if daemon.Warning != "" {
+		ui.PrintWarn(daemon.Warning)
+	}
+	if flushWarning != "" && flushWarning != daemon.Warning && flushWarning != daemon.Error {
+		ui.PrintWarn(flushWarning)
 	}
 
 	fmt.Println()
@@ -100,4 +107,22 @@ func runStatus() {
 		fmt.Println()
 	}
 
+}
+
+func printTrackingState(paused, running bool, stateErr error, trackingError string) {
+	switch {
+	case paused:
+		ui.PrintWarn("Tracking: PAUSED")
+		if trackingError != "" {
+			ui.PrintWarn(trackingError)
+		}
+	case trackingError != "":
+		ui.PrintWarn(fmt.Sprintf("Tracking: TEMPORARILY UNAVAILABLE (%s)", trackingError))
+	case stateErr != nil:
+		ui.PrintWarn("Tracking: UNKNOWN (daemon state unavailable)")
+	case running:
+		ui.PrintOK("Tracking: ACTIVE")
+	default:
+		ui.PrintInfo("Tracking: INACTIVE (daemon not running)")
+	}
 }

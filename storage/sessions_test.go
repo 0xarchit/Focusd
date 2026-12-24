@@ -283,3 +283,45 @@ func TestSessionExistsMatchesIdentityAndStart(t *testing.T) {
 		t.Error("the legacy identity must not match a hashed install")
 	}
 }
+
+// TestRecoverActiveSessionClampsToNow pins M8: a heartbeat ahead of the current
+// clock must not bill the interval into the future.
+func TestRecoverActiveSessionClampsToNow(t *testing.T) {
+	setupStorageEnv(t)
+
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.Local)
+	start := now.Add(-10 * time.Minute)
+	if err := SaveActiveSession(&ActiveSessionRecord{
+		AppName: "Code", ExeName: "code", AppID: "code|aaaa1111",
+		StartTime: start, LastSeen: now.Add(6 * time.Hour), Date: "2026-10-18",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := RecoverActiveSession(now)
+	if err != nil {
+		t.Fatalf("RecoverActiveSession: %v", err)
+	}
+	if recovered == nil || !recovered.EndTime.Equal(now) || recovered.DurationSecs != 600 {
+		t.Fatalf("recovered = %+v; want [start, now] with 600s", recovered)
+	}
+}
+
+// TestRecoverActiveSessionSkipsFutureStart pins the backward-step half of M8:
+// a start after the current clock has nothing billable.
+func TestRecoverActiveSessionSkipsFutureStart(t *testing.T) {
+	setupStorageEnv(t)
+
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.Local)
+	if err := SaveActiveSession(&ActiveSessionRecord{
+		AppName: "Code", ExeName: "code", AppID: "code|aaaa1111",
+		StartTime: now.Add(5 * time.Minute), LastSeen: now.Add(15 * time.Minute), Date: "2026-10-18",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := RecoverActiveSession(now)
+	if err != nil || recovered != nil {
+		t.Fatalf("recovered = %+v, err = %v; want nothing billed from a future start", recovered, err)
+	}
+}

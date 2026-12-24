@@ -143,8 +143,8 @@ func TestPrivateFilePublicationFailurePreservesLockedDestination(t *testing.T) {
 	if err := WritePrivateFileAtomic(path, func(w io.Writer) error {
 		_, err := io.WriteString(w, "replacement")
 		return err
-	}); err == nil {
-		t.Fatal("expected publication failure for delete-locked destination")
+	}); !errors.Is(err, ErrPrivateFileDestination) {
+		t.Fatalf("expected destination failure for delete-locked report, got %v", err)
 	}
 	content, err := os.ReadFile(path)
 	if err != nil || string(content) != "original" {
@@ -153,5 +153,34 @@ func TestPrivateFilePublicationFailurePreservesLockedDestination(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(dir, ".focusd-export-*"))
 	if err != nil || len(files) != 0 {
 		t.Fatalf("staged files remain after publication failure: %v, err=%v", files, err)
+	}
+}
+
+func TestPrivateFileRejectsVolumesWithoutPersistentACLsBeforeWriting(t *testing.T) {
+	for _, rejectCheck := range []int{1, 2} {
+		path := filepath.Join(t.TempDir(), "report.csv")
+		original := privateFileVolumeInformation
+		checks := 0
+		func() {
+			defer func() { privateFileVolumeInformation = original }()
+			privateFileVolumeInformation = func(_ windows.Handle, _ *uint16, _ uint32, _, _, flags *uint32, _ *uint16, _ uint32) error {
+				checks++
+				if checks != rejectCheck {
+					*flags = windows.FILE_PERSISTENT_ACLS
+				}
+				return nil
+			}
+			err := WritePrivateFileAtomic(path, func(io.Writer) error {
+				t.Error("the writer received a destination without persistent ACLs")
+				return nil
+			})
+			if !errors.Is(err, ErrPrivateFileDestination) || checks != rejectCheck {
+				t.Fatalf("volume check %d: checks=%d, error=%v", rejectCheck, checks, err)
+			}
+			entries, err := os.ReadDir(filepath.Dir(path))
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("volume check %d left files behind: %v, %v", rejectCheck, entries, err)
+			}
+		}()
 	}
 }

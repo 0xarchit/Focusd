@@ -17,11 +17,17 @@ import (
 
 const ClockChangeTolerance = 120 * time.Second
 const ClockUnknownBootGap = 30 * 24 * time.Hour
-const clockTicksPerSecond = uint64(10000000)
+
+// Allow a few seconds of clock jitter in a session. Retention uses the
+// larger ClockChangeTolerance, including drift since the original anchor.
+const sessionClockTolerance = 3 * time.Second
+const clockTick = 100 * time.Nanosecond
+const clockTicksPerSecond = uint64(time.Second / clockTick)
 const clockCheckpointTicks = 30 * clockTicksPerSecond
 
 type ClockEvent struct {
 	Discontinuity bool
+	Adjusted      bool
 	Slept         bool
 	ZoneChanged   bool
 	LastSafe      time.Time
@@ -87,9 +93,12 @@ func elapsedSeconds(a, b uint64) (float64, bool) {
 func wallSeconds(a, b time.Time) float64 {
 	return float64(b.Unix()-a.Unix()) + float64(b.Nanosecond()-a.Nanosecond())/1e9
 }
-func discrepancy(a, b storage.ClockCheckpoint) bool {
+func clockDriftSeconds(a, b storage.ClockCheckpoint) float64 {
 	elapsed, ok := elapsedSeconds(a.InterruptTicks, b.InterruptTicks)
-	return !ok || math.Abs(wallSeconds(a.WallUTC, b.WallUTC)-elapsed) > ClockChangeTolerance.Seconds()
+	if !ok {
+		return math.Inf(1)
+	}
+	return math.Abs(wallSeconds(a.WallUTC, b.WallUTC) - elapsed)
 }
 func randomClockID() (string, error) {
 	var id [16]byte
@@ -128,9 +137,16 @@ func (g *ClockGuard) Observe(sample system.ClockSample, startup bool) (ClockEven
 				event.Slept = elapsed-active > 2
 			}
 		}
-		event.Discontinuity = discrepancy(previous, current)
-		if state.Anchor != nil && sameBoot(*state.Anchor, current) && discrepancy(*state.Anchor, current) {
+		drift := clockDriftSeconds(previous, current)
+		event.Discontinuity = drift > ClockChangeTolerance.Seconds()
+		if state.Anchor != nil && sameBoot(*state.Anchor, current) && clockDriftSeconds(*state.Anchor, current) > ClockChangeTolerance.Seconds() {
 			event.Discontinuity = true
+		}
+		if !event.Discontinuity && !event.Slept && !event.ZoneChanged && drift > sessionClockTolerance.Seconds() {
+			// Project the last sample forward by actual elapsed time on the
+			// old clock. The next interval starts on the corrected clock.
+			event.Adjusted = true
+			event.LastSafe = previous.WallUTC.Add(time.Duration(current.InterruptTicks-previous.InterruptTicks) * clockTick)
 		}
 	}
 

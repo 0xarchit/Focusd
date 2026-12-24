@@ -3,6 +3,7 @@ package coreapi
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,8 @@ import (
 
 	"focusd/storage"
 	"focusd/system"
+
+	"golang.org/x/sys/windows"
 )
 
 // ExportFormat identifies the supported usage file representation.
@@ -44,12 +47,46 @@ func ExportUsage(options ExportOptions) (string, error) {
 		return "", fmt.Errorf("read export usage: %w", err)
 	}
 	stats = ApplyDisplayOverrides(stats)
-	if err := system.WritePrivateFileAtomic(path, func(w io.Writer) error {
+	write := func(w io.Writer) error {
 		return writeUsage(w, options.Format, stats)
-	}); err != nil {
+	}
+	err = writeLocalUsageExport(path, write)
+	if options.Destination == "" && errors.Is(err, system.ErrPrivateFileDestination) {
+		profile := os.Getenv("USERPROFILE")
+		if filepath.IsAbs(profile) {
+			fallback := filepath.Join(profile, "Downloads", filepath.Base(path))
+			if !strings.EqualFold(path, fallback) {
+				if fallbackErr := writeLocalUsageExport(fallback, write); fallbackErr == nil {
+					return fallback, nil
+				} else {
+					err = errors.Join(err, fmt.Errorf("profile Downloads: %w", fallbackErr))
+				}
+			}
+		}
+	}
+	if err != nil {
 		return "", fmt.Errorf("write export: %w", err)
 	}
 	return path, nil
+}
+
+var exportDriveType = windows.GetDriveType
+
+func writeLocalUsageExport(path string, write func(io.Writer) error) error {
+	volume := filepath.VolumeName(path)
+	if len(volume) != 2 || volume[1] != ':' {
+		return fmt.Errorf("%w: usage export requires a local drive", system.ErrPrivateFileDestination)
+	}
+	root, err := windows.UTF16PtrFromString(volume + `\`)
+	if err != nil {
+		return fmt.Errorf("%w: %w", system.ErrPrivateFileDestination, err)
+	}
+	switch exportDriveType(root) {
+	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE, windows.DRIVE_RAMDISK:
+		return system.WritePrivateFileAtomic(path, write)
+	default:
+		return fmt.Errorf("%w: usage export requires a local writable drive", system.ErrPrivateFileDestination)
+	}
 }
 
 func exportPath(options ExportOptions) (string, error) {
@@ -72,16 +109,39 @@ func exportPath(options ExportOptions) (string, error) {
 	}
 	path := options.Destination
 	if path == "" {
-		profile := os.Getenv("USERPROFILE")
-		if profile == "" {
-			return "", fmt.Errorf("USERPROFILE not set")
+		dir, err := downloadsDir()
+		if err != nil {
+			return "", err
 		}
-		path = filepath.Join(profile, "Downloads", "focusd_export."+string(options.Format))
+		path = filepath.Join(dir, "focusd_export."+string(options.Format))
 	}
 	if !strings.EqualFold(filepath.Ext(path), "."+string(options.Format)) {
 		return "", fmt.Errorf("export extension must match %s format", options.Format)
 	}
 	return filepath.Abs(path)
+}
+
+// downloadsDir resolves the default export directory. It is a variable so the
+// relocated-Downloads case can be unit tested without touching the real shell.
+var downloadsDir = func() (string, error) {
+	return resolveDownloadsDir(knownDownloadsPath, os.Getenv("USERPROFILE"))
+}
+
+// knownDownloadsPath asks the shell for the real Downloads known folder. Users
+// can relocate it (for example to another drive), so joining
+// %USERPROFILE%\Downloads is only a fallback.
+func knownDownloadsPath() (string, error) {
+	return windows.KnownFolderPath(windows.FOLDERID_Downloads, 0)
+}
+
+func resolveDownloadsDir(known func() (string, error), profile string) (string, error) {
+	if path, err := known(); err == nil && filepath.IsAbs(path) && !strings.HasPrefix(filepath.VolumeName(path), `\\`) {
+		return path, nil
+	}
+	if profile == "" {
+		return "", fmt.Errorf("USERPROFILE not set")
+	}
+	return filepath.Join(profile, "Downloads"), nil
 }
 
 func writeUsage(w io.Writer, format ExportFormat, stats []storage.AppDailyStat) error {

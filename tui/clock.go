@@ -20,6 +20,7 @@ type daemonStatus struct {
 	ManualPaused  bool   `json:"manual_paused"`
 	Shutdown      bool   `json:"shutdown"`
 	Error         string `json:"error"`
+	Warning       string `json:"warning"`
 }
 type daemonStatusMsg struct {
 	response coreapi.Response
@@ -99,6 +100,22 @@ func offlineResetCmd(request coreapi.Request) tea.Cmd {
 	}
 }
 func (m *Model) handleRPCResult(msg daemonRPCMsg) tea.Cmd {
+	if msg.request.Command == "stop" {
+		warning := msg.response.StopWarning(msg.err)
+		switch {
+		case !coreapi.StopAccepted(msg.err):
+			m.addToast("Daemon shutdown was not confirmed: "+msg.err.Error(), toastError)
+		case msg.err != nil || msg.response.State == "guarded" || msg.response.State == "failed":
+			m.addToast("Daemon is shutting down with a warning: "+warning, toastError)
+		case warning != "":
+			m.addToast("Daemon shutdown requested. "+warning, toastInfo)
+		case msg.response.State == "deferred":
+			m.addToast("Daemon will stop after the database operation finishes", toastInfo)
+		default:
+			m.addToast("Daemon shutdown requested", toastInfo)
+		}
+		return m.daemonStatusCmd()
+	}
 	m.operationPending = false
 	response := msg.response
 	if response.State == "failed" {
@@ -154,7 +171,7 @@ func (m *Model) handleRPCResult(msg daemonRPCMsg) tea.Cmd {
 		if result.Warning != "" {
 			m.addToast(result.Warning, toastWarning)
 		}
-		return tea.Batch(m.daemonStatusCmd(), loadDashboard(), m.loadStatsCmd())
+		return tea.Batch(m.daemonStatusCmd(), m.beginDashboardLoad(), m.beginStatsLoad())
 	}
 	if msg.request.Command == "retention-preview" {
 		if err := json.Unmarshal(response.Data, &m.retentionPreview); err != nil {

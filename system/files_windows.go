@@ -5,6 +5,7 @@ package system
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,10 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// ErrPrivateFileDestination identifies a path that could not safely receive
+// the private file.
+var ErrPrivateFileDestination = errors.New("destination cannot store private files")
 
 // WritePrivateFileAtomic publishes a fully written file with a protected DACL.
 // The current user, SYSTEM and administrators have access; inherited grants are
@@ -28,14 +33,14 @@ func WritePrivateFileAtomic(path string, write func(io.Writer) error) error {
 		return err
 	}
 	if err := ensurePrivateFileParent(target); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrPrivateFileDestination, err)
 	}
 	if err := validatePrivateFilePath(target); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrPrivateFileDestination, err)
 	}
 	targetGuard, err := lockPrivateFileTarget(target)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrPrivateFileDestination, err)
 	}
 	if targetGuard != 0 {
 		defer func() {
@@ -62,7 +67,7 @@ func WritePrivateFileAtomic(path string, write func(io.Writer) error) error {
 		SecurityDescriptor: descriptor,
 	}
 	if err := windows.CreateDirectory(dirPtr, &attributes); err != nil {
-		return fmt.Errorf("create private staging directory: %w", err)
+		return fmt.Errorf("%w: create private staging directory: %w", ErrPrivateFileDestination, err)
 	}
 	defer os.Remove(stageDir)
 	stage := filepath.Join(stageDir, "data")
@@ -73,7 +78,7 @@ func WritePrivateFileAtomic(path string, write func(io.Writer) error) error {
 	handle, err := windows.CreateFile(stagePtr, windows.GENERIC_WRITE, 0, &attributes, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
 	runtime.KeepAlive(descriptor)
 	if err != nil {
-		return fmt.Errorf("create private staged file: %w", err)
+		return fmt.Errorf("%w: create private staged file: %w", ErrPrivateFileDestination, err)
 	}
 	file := os.NewFile(uintptr(handle), stage)
 	published := false
@@ -83,6 +88,9 @@ func WritePrivateFileAtomic(path string, write func(io.Writer) error) error {
 			os.Remove(stage)
 		}
 	}()
+	if err := requirePersistentACLs(handle); err != nil {
+		return fmt.Errorf("%w: %w", ErrPrivateFileDestination, err)
+	}
 	if err := write(file); err != nil {
 		return err
 	}
@@ -93,7 +101,7 @@ func WritePrivateFileAtomic(path string, write func(io.Writer) error) error {
 		return err
 	}
 	if err := validatePrivateFilePath(target); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrPrivateFileDestination, err)
 	}
 	targetPtr, err := windows.UTF16PtrFromString(target)
 	if err != nil {
@@ -108,7 +116,7 @@ func WritePrivateFileAtomic(path string, write func(io.Writer) error) error {
 		targetGuard = 0
 	}
 	if err := windows.MoveFileEx(stagePtr, targetPtr, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
-		return fmt.Errorf("publish private file: %w", err)
+		return fmt.Errorf("%w: publish private file: %w", ErrPrivateFileDestination, err)
 	}
 	published = true
 	return nil
@@ -147,6 +155,15 @@ func ensurePrivateFileParent(path string) error {
 			break
 		}
 	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	volumeErr := requirePersistentACLs(windows.Handle(parent.Fd()))
+	parent.Close()
+	if volumeErr != nil {
+		return volumeErr
+	}
 	for i := len(missing) - 1; i >= 0; i-- {
 		if err := os.Mkdir(missing[i], 0700); err != nil && !os.IsExist(err) {
 			return err
@@ -154,6 +171,19 @@ func ensurePrivateFileParent(path string) error {
 		if err := rejectReparsePath(missing[i]); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+var privateFileVolumeInformation = windows.GetVolumeInformationByHandle
+
+func requirePersistentACLs(handle windows.Handle) error {
+	var flags uint32
+	if err := privateFileVolumeInformation(handle, nil, 0, nil, nil, &flags, nil, 0); err != nil {
+		return fmt.Errorf("check volume access-control support: %w", err)
+	}
+	if flags&windows.FILE_PERSISTENT_ACLS == 0 {
+		return errors.New("volume does not enforce persistent access-control lists")
 	}
 	return nil
 }

@@ -17,8 +17,12 @@ type ClassifiedObservation struct {
 
 // ClassifyObservation separates a stored title from browser metadata before redaction.
 func ClassifyObservation(exeName, exePath, rawTitle string) ClassifiedObservation {
+	return classifyWindow(exeName, exePath, rawTitle, system.GetPrivacyMode())
+}
+
+func classifyWindow(exeName, exePath, rawTitle, mode string) ClassifiedObservation {
 	tor := isTorBrowserIdentity(exeName, exePath)
-	return classifyObservation(exeName, rawTitle, system.GetPrivacyMode(), system.IsBrowser(exeName) || tor, tor)
+	return classifyObservation(exeName, rawTitle, mode, system.IsBrowser(exeName) || tor, tor)
 }
 
 func classifyObservation(exeName, rawTitle, mode string, browser, tor bool) ClassifiedObservation {

@@ -175,8 +175,9 @@ func TestIdlePollExcludesIdleTime(t *testing.T) {
 	readIdleSeconds = func() (int, error) { return 300, nil }
 	t.Cleanup(func() { readIdleSeconds = original })
 
-	tracker := &Tracker{pollInterval: time.Second}
-	start := time.Now().Add(-time.Hour)
+	now := time.Date(2026, time.June, 26, 12, 0, 0, 0, time.Local)
+	tracker := &Tracker{pollInterval: time.Second, now: func() time.Time { return now }}
+	start := now.Add(-time.Hour)
 	tracker.currentSession = &activeSession{
 		AppName:     "TestApp",
 		ExeName:     "test.exe",
@@ -195,9 +196,8 @@ func TestIdlePollExcludesIdleTime(t *testing.T) {
 		t.Fatalf("expected 1 flushed session, got %d", len(tracker.pendingSessions))
 	}
 	s := tracker.pendingSessions[0]
-	// 3600s of session minus the 300s idle tail, allowing timer slack.
-	if s.DurationSecs < 3290 || s.DurationSecs > 3310 {
-		t.Errorf("billed duration = %d; want ~3300 (idle tail excluded)", s.DurationSecs)
+	if s.DurationSecs != 3300 {
+		t.Errorf("billed duration = %d; want 3300 (idle tail excluded)", s.DurationSecs)
 	}
 }
 
@@ -569,6 +569,46 @@ func TestHandleIPCConnectionAcceptsSmallRequest(t *testing.T) {
 	response, err := bufio.NewReader(client).ReadString('\n')
 	if err != nil {
 		t.Fatalf("read failed: %v", err)
+	}
+	var parsed coreapi.Response
+	if err := json.Unmarshal([]byte(strings.TrimSpace(response)), &parsed); err != nil || !parsed.OK || parsed.RequestID != request.RequestID {
+		t.Errorf("invalid reply: %s", response)
+	}
+	<-done
+}
+
+// TestHandleIPCConnectionRepliesAfterSlowController pins M7: the read deadline
+// must not cover the controller's work, or a reply is lost after the command
+// was already applied.
+func TestHandleIPCConnectionRepliesAfterSlowController(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+
+	c := testController(t)
+	original := ipcConnectionTimeout
+	ipcConnectionTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { ipcConnectionTimeout = original })
+
+	go func() {
+		queued := <-c.requests
+		// Longer than the read deadline, like a controller doing SQLite work.
+		time.Sleep(3 * ipcConnectionTimeout)
+		queued.reply <- c.handle(queued.request)
+	}()
+	done := make(chan struct{})
+	go func() {
+		c.tracker.handleIPCConnection(server)
+		close(done)
+	}()
+
+	request := controllerCommand("status")
+	data, _ := json.Marshal(request)
+	if _, err := client.Write(append(data, '\n')); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	response, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reply lost after a slow controller: %v", err)
 	}
 	var parsed coreapi.Response
 	if err := json.Unmarshal([]byte(strings.TrimSpace(response)), &parsed); err != nil || !parsed.OK || parsed.RequestID != request.RequestID {

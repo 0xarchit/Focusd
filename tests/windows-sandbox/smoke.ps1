@@ -254,12 +254,24 @@ try {
     Assert-Result ($badUpdate.ExitCode -eq 1) 'native updater rejects an invalid installer checksum'
     Assert-Result ((Get-InstalledVersion) -eq '1.0.0') 'invalid update leaves the installed release intact'
 
+    $trackingNotice = Join-Path $install 'update-tracking-pending'
+    New-Item -ItemType File -Path $trackingNotice | Out-Null
+    $trackingStatus = (& $cli status | Out-String)
+    Assert-Result ($LASTEXITCODE -eq 0 -and $trackingStatus -match 'Tracking was stopped for an update') 'status reports a stopped updater handoff'
     $digest = (Get-Content -LiteralPath "$version2.sha256" -Raw).Trim()
-    $update = Start-Process -FilePath $launcher -ArgumentList "`"$version2`" $digest" -PassThru -WindowStyle Hidden
-    if (-not $update.WaitForExit(15000)) { throw 'Native test launcher blocked waiting for the installer.' }
-    Assert-Result ($update.ExitCode -eq 0) 'native updater starts the verified EXE installer'
-    Wait-ForResult { (Get-InstalledVersion) -eq '1.0.1' -and (Test-DaemonRunning) } 'upgrade installs the next release and starts the daemon after the launcher exits'
-    Wait-ForResult { Test-Path -LiteralPath (Join-Path $install 'ipc.endpoint.json') } 'upgraded daemon is ready before the next installer run'
+    $noticeLock = [IO.File]::Open($trackingNotice, 'Open', 'Read', 'Read')
+    try {
+        $update = Start-Process -FilePath $launcher -ArgumentList "`"$version2`" $digest" -PassThru -WindowStyle Hidden
+        if (-not $update.WaitForExit(15000)) { throw 'Native test launcher blocked waiting for the installer.' }
+        Assert-Result ($update.ExitCode -eq 0) 'native updater starts the verified EXE installer'
+        Wait-ForResult { (Get-InstalledVersion) -eq '1.0.1' -and (Test-DaemonRunning) } 'upgrade installs the next release and starts the daemon after the launcher exits'
+        Wait-ForResult { Test-Path -LiteralPath (Join-Path $install 'ipc.endpoint.json') } 'upgraded daemon is ready before the next installer run'
+        Invoke-Focusd 'status'
+        Assert-Result (Test-Path -LiteralPath $trackingNotice) 'notice remains while its file is locked'
+    } finally {
+        $noticeLock.Dispose()
+    }
+    Wait-ForResult { -not (Test-Path -LiteralPath $trackingNotice) } 'healthy daemon clears the stopped update notice'
     Assert-Payload '1.0.1'
     Assert-Result (-not (Get-StartupEntry)) 'native upgrade preserves startup off'
     Assert-UserRegistry $installedUserPath

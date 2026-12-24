@@ -15,9 +15,23 @@ func runRetentionStatus() {
 	}
 	defer storage.Close()
 
-	days := storage.GetRetentionDays()
-	ui.PrintInfo(fmt.Sprintf("Data retention: %d days", days))
-	fmt.Printf("Data older than %d days is automatically deleted.\n", days)
+	days, err := storage.ConfiguredRetentionDays()
+	if err != nil {
+		ui.PrintError(fmt.Sprintf("Data retention setting is invalid: %v", err))
+		ui.PrintWarn("Automatic deletion is paused until the setting is fixed.")
+	} else {
+		ui.PrintInfo(fmt.Sprintf("Data retention: %d days", days))
+		if reason := storage.RetentionHoldReason(); reason != "" {
+			ui.PrintWarn(fmt.Sprintf("Automatic deletion is paused: %s.", reason))
+			fmt.Println("Review the pending cleanup in the TUI to resume automatic deletion.")
+		} else {
+			fmt.Printf("Data older than %d days is automatically deleted.\n", days)
+		}
+	}
+	fmt.Println("Note: automatic deletion covers only the live database; migration (.pre-v3) and reset backups under %APPDATA%\\focusd can still contain older history.")
+	if count, err := storage.RetainedBackupCount(); err == nil {
+		fmt.Printf("Backup files retained outside the retention window: %d.\n", count)
+	}
 	fmt.Printf("Allowed range: %d-%d days. Default: %d days.\n",
 		storage.MinRetentionDays, storage.MaxRetentionDays, storage.DefaultRetentionDays)
 }
@@ -30,7 +44,7 @@ func runRetentionSet(daysStr string) {
 	defer storage.Close()
 
 	days, err := strconv.Atoi(daysStr)
-	if err != nil {
+	if err != nil || days < storage.MinRetentionDays || days > storage.MaxRetentionDays {
 		ui.PrintError(fmt.Sprintf("Invalid number of days. Please provide a number between %d and %d.",
 			storage.MinRetentionDays, storage.MaxRetentionDays))
 		os.Exit(1)

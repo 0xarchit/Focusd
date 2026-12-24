@@ -144,8 +144,13 @@ func TestTabHitRegionsMatchTheFrame(t *testing.T) {
 func TestTabHitRegionsWithTrackingWarning(test *testing.T) {
 	model, _ := renderFrame(test, tabDashboard)
 	model.daemonActive = true
+	model.daemonStatus.ManualPaused = true
 	model.daemonStatus.Error = "database busy"
-	lines := strings.Split(model.View(), "\n")
+	frame := model.View()
+	if !strings.Contains(frame, "TRACKING PAUSED") || !strings.Contains(frame, "database busy") {
+		test.Fatal("paused tracking header hides its persistence failure")
+	}
+	lines := strings.Split(frame, "\n")
 	row, column := labelPos(lines, "[2] STATS")
 	region := regionByID(model, "tab-1")
 	if row < 0 || region == nil || row < region.Y1 || row >= region.Y2 || column != region.X1 {

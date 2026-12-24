@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"focusd/coreapi"
 	"focusd/system"
@@ -38,26 +39,15 @@ func startDaemonProcess() error {
 	if err != nil {
 		return fmt.Errorf("could not determine daemon state: %w", err)
 	}
-	if count >= 1 {
-		return fmt.Errorf("focusd process exists but authenticated control is unavailable; check its startup status")
-	}
-
-	pid, err := system.StartDaemon()
-	if err != nil {
-		return fmt.Errorf("failed to start background process: %w", err)
-	}
-	ready := false
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		response, callErr := coreapi.Call(coreapi.Request{Command: "status"})
-		if callErr == nil && response.OK {
-			ready = true
-			break
+	if count == 0 {
+		if _, err := system.StartDaemon(); err != nil {
+			return fmt.Errorf("failed to start background process: %w", err)
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
-	if !ready {
-		return fmt.Errorf("background process %d did not publish an authenticated ready endpoint", pid)
+	control := shutdownControl{endpoint: coreapi.ReadEndpoint, probe: coreapi.CallWithTimeout, now: time.Now, wait: time.Sleep}
+	pid, err := control.waitForReady(filepath.Join(dir, system.DaemonProcessName))
+	if err != nil {
+		return err
 	}
 
 	ui.PrintOK("focusd started in background")
@@ -69,30 +59,56 @@ func startDaemonProcess() error {
 	return nil
 }
 
+// stopDaemon sends one generation-bound request. If its reply is lost, a
+// fresh stop could be accepted after a reset that rejected the first request.
+func stopDaemon(generation string, call func(coreapi.Request) (coreapi.Response, error)) (coreapi.Response, error) {
+	if generation == "" {
+		return coreapi.Response{}, fmt.Errorf("daemon generation is unavailable")
+	}
+	return call(coreapi.Request{Command: "stop", Generation: generation})
+}
+
 func runStop() {
-	if coreapi.SendIPCCmd("stop") {
-		ui.PrintOK("focusd stopped gracefully")
-		return
+	endpoint, err := coreapi.ReadEndpoint()
+	if os.IsNotExist(err) {
+		dir, dirErr := daemonDirectory()
+		if dirErr == nil {
+			count, countErr := system.CountInstancesInDirChecked(system.DaemonProcessName, dir)
+			if countErr == nil && count == 0 {
+				ui.PrintInfo("focusd is not running.")
+				return
+			}
+		}
 	}
-	dir, err := daemonDirectory()
 	if err != nil {
-		ui.PrintError(err.Error())
+		ui.PrintError(fmt.Sprintf("Could not identify Focusd daemon: %v", err))
 		os.Exit(1)
-	}
-	count, err := system.CountInstancesInDirChecked(system.DaemonProcessName, dir)
-	if err != nil {
-		ui.PrintError(fmt.Sprintf("Could not determine daemon state: %v", err))
-		os.Exit(1)
-	}
-	if count < 1 {
-		ui.PrintInfo("focusd is not running.")
-		return
 	}
 
-	if err := system.KillInstancesInDir(system.DaemonProcessName, dir); err != nil {
-		ui.PrintError(fmt.Sprintf("Could not stop focusd completely: %v", err))
-		os.Exit(1)
-	} else {
-		ui.PrintOK("focusd stopped (forced)")
+	response, stopErr := stopDaemon(endpoint.Generation, coreapi.Call)
+	if stopErr == nil {
+		if warning := response.StopWarning(nil); warning != "" {
+			ui.PrintWarn("Focusd accepted shutdown with a tracking warning: " + warning)
+			if response.State == "guarded" || response.State == "failed" {
+				os.Exit(1)
+			}
+		}
+		if response.State == "deferred" {
+			ui.PrintInfo("Focusd will stop after the database operation finishes.")
+		} else {
+			ui.PrintOK("Focusd shutdown requested.")
+		}
+		return
 	}
+	var rpcError *coreapi.RPCError
+	if errors.As(stopErr, &rpcError) {
+		if coreapi.StopAccepted(stopErr) {
+			ui.PrintError(fmt.Sprintf("Focusd is shutting down with a warning: %s", rpcError.Error()))
+		} else {
+			ui.PrintError(fmt.Sprintf("Focusd did not stop: %s", rpcError.Error()))
+		}
+	} else {
+		ui.PrintError(fmt.Sprintf("Could not confirm Focusd shutdown: %v. Run 'focusd status' before retrying.", stopErr))
+	}
+	os.Exit(1)
 }

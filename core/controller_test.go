@@ -197,6 +197,35 @@ func TestControllerReportsSessionWriteFailureUntilRecovery(test *testing.T) {
 	}
 }
 
+func TestControllerReportsRejectedIntervalsAfterRestart(t *testing.T) {
+	c := testController(t)
+	now := time.Now().Truncate(time.Second)
+	c.tracker.pendingSessions = []*storage.Session{
+		{SessionID: "rejected", AppName: "App", ExeName: "app.exe", StartTime: now.Add(-time.Minute), EndTime: now, DurationSecs: 1, Date: dateStr(now)},
+	}
+	if response := c.handle(controllerCommand("flush")); !response.OK || response.Error != "" || !strings.Contains(string(response.Data), "excluded from totals: 1") {
+		t.Fatalf("initial flush hid the rejected interval: %+v", response)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	c.tracker = &Tracker{ipcToken: "test-token"}
+	for _, command := range []string{"status", "flush", "stop"} {
+		response := c.handle(controllerCommand(command))
+		var status daemonStatus
+		if err := json.Unmarshal(response.Data, &status); err != nil ||
+			!response.OK || response.Error != "" || !strings.Contains(status.Warning, "excluded from totals: 1") {
+			t.Fatalf("%s after restart = %+v, warning=%q, err=%v", command, response, status.Warning, err)
+		}
+	}
+	if !c.pendingStop {
+		t.Fatal("checkpoint warning prevented daemon shutdown")
+	}
+}
+
 func TestControllerTimerWritesRespectGuardAndBusyOperation(t *testing.T) {
 	c := testController(t)
 	c.readClockSample = func() (system.ClockSample, error) { return system.ClockSample{}, fmt.Errorf("invalid clock") }
@@ -275,24 +304,205 @@ func TestSubmittedStopRepliesBeforeCancellation(t *testing.T) {
 }
 
 func TestAuthenticatedStopWritesSocketAcknowledgement(t *testing.T) {
+	for _, failCheckpoint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("checkpoint failure=%t", failCheckpoint), func(t *testing.T) {
+			c := testController(t)
+			if failCheckpoint {
+				c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error {
+					return errors.New("disk full")
+				}
+			}
+			server, client := net.Pipe()
+			defer client.Close()
+			done := make(chan struct{})
+			go func() { c.tracker.handleIPCConnection(server); close(done) }()
+			go func() { queued := <-c.requests; c.processRequest(queued) }()
+			request := controllerCommand("stop")
+			encoded, _ := json.Marshal(request)
+			if _, err := client.Write(append(encoded, '\n')); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(client).ReadBytes('\n')
+			if err != nil {
+				t.Fatalf("stop socket closed before ACK: %v", err)
+			}
+			var response coreapi.Response
+			if err = json.Unmarshal(line, &response); err != nil || !response.OK || response.RequestID != request.RequestID {
+				t.Fatalf("stop socket acknowledgement invalid: %s", line)
+			}
+			if warning := response.StopWarning(nil); strings.Contains(warning, "disk full") != failCheckpoint {
+				t.Fatalf("stop socket warning = %q", warning)
+			}
+			<-done
+		})
+	}
+}
+
+// TestFlushDoesNotAcknowledgeFailedPersistence pins L38: the flush receipt must
+// report the write error instead of claiming success.
+func TestFlushDoesNotAcknowledgeFailedPersistence(t *testing.T) {
 	c := testController(t)
-	server, client := net.Pipe()
-	defer client.Close()
-	done := make(chan struct{})
-	go func() { c.tracker.handleIPCConnection(server); close(done) }()
+	c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error {
+		return errors.New("disk full")
+	}
+
+	response := c.handle(controllerCommand("flush"))
+
+	if response.OK || response.State != "failed" || !strings.Contains(response.Error, "save tracked activity: disk full") {
+		t.Fatalf("flush acknowledged a failed write: %+v", response)
+	}
+}
+
+func TestFlushReportsSuccessfulCheckpointRetry(t *testing.T) {
+	c := testController(t)
+	start := time.Now().Truncate(time.Second)
+	c.tracker.pendingSessions = []*storage.Session{{
+		SessionID: "flush-retry", AppName: "Editor", ExeName: "editor.exe",
+		StartTime: start, EndTime: start.Add(time.Minute), Date: dateStr(start), DurationSecs: 60,
+	}}
+	attempts := 0
+	c.tracker.writeCheckpoint = func(sessions []*storage.Session, active *storage.ActiveSessionRecord) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("first checkpoint failed")
+		}
+		return storage.WriteCheckpoint(sessions, active)
+	}
+	response := c.handle(controllerCommand("flush"))
+	if !response.OK || response.Error != "" || attempts != 2 || c.tracker.sessionWriteErr != nil || len(c.tracker.pendingSessions) != 0 {
+		t.Fatalf("flush did not report successful retry: response=%+v, attempts=%d, write error=%v", response, attempts, c.tracker.sessionWriteErr)
+	}
+	sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
+	if err != nil || len(sessions) != 1 || sessions[0].SessionID != "flush-retry" {
+		t.Fatalf("retried checkpoint did not save pending activity: %v, %v", sessions, err)
+	}
+}
+
+// TestStopReportsFailedFlushButStillStops pins that stop is honest about an
+// unsaved tail without leaving the daemon running.
+func TestStopReportsFailedFlushButStillStops(t *testing.T) {
+	c := testController(t)
+	c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error {
+		return errors.New("disk full")
+	}
+
+	response := c.handle(controllerCommand("stop"))
+
+	if !response.OK || response.State != "failed" || !strings.Contains(response.StopWarning(nil), "save tracked activity: disk full") {
+		t.Fatalf("stop did not acknowledge shutdown with a persistence warning: %+v", response)
+	}
+	if !c.pendingStop {
+		t.Fatal("a failed flush left the daemon running; the user asked it to stop")
+	}
+}
+
+// TestFlushAndStopReportGuardedClock distinguishes a refused flush from an
+// acknowledged stop when the clock is unverified.
+func TestFlushAndStopReportGuardedClock(t *testing.T) {
+	c := testController(t)
+	c.readClockSample = func() (system.ClockSample, error) { return system.ClockSample{}, fmt.Errorf("sample unavailable") }
+
+	for _, command := range []string{"flush", "stop"} {
+		response := c.handle(controllerCommand(command))
+		if response.OK != (command == "stop") || response.State != "guarded" || response.Error == "" {
+			t.Fatalf("%s with an unverified clock = %+v", command, response)
+		}
+	}
+}
+
+// TestFlushStillSucceedsWhenPersistenceWorks keeps the happy path pinned.
+func TestFlushStillSucceedsWhenPersistenceWorks(t *testing.T) {
+	c := testController(t)
+	if response := c.handle(controllerCommand("flush")); !response.OK || response.Error != "" {
+		t.Fatalf("flush = %+v; want success", response)
+	}
+}
+
+func TestStopDuringResetPreservesFailureReceipt(t *testing.T) {
+	c := testController(t)
+	c.busy = true
+	c.operations["reset-operation"] = coreapi.Response{OK: true, State: "running"}
 	go func() { queued := <-c.requests; c.processRequest(queued) }()
-	request := controllerCommand("stop")
-	encoded, _ := json.Marshal(request)
-	if _, err := client.Write(append(encoded, '\n')); err != nil {
-		t.Fatal(err)
+
+	response := c.tracker.SubmitRequest(controllerCommand("stop"))
+	if response.OK || response.State != "busy" || c.pendingStop {
+		t.Fatalf("stop during reset = %+v pending=%v; want the daemon to remain running", response, c.pendingStop)
 	}
-	line, err := bufio.NewReader(client).ReadBytes('\n')
-	if err != nil {
-		t.Fatalf("stop socket closed before ACK: %v", err)
+	select {
+	case <-c.tracker.ctx.Done():
+		t.Fatal("a rejected stop cancelled the controller")
+	default:
 	}
-	var response coreapi.Response
-	if err = json.Unmarshal(line, &response); err != nil || !response.OK || response.RequestID != request.RequestID {
-		t.Fatalf("stop socket acknowledgement invalid: %s", line)
+	c.finishReset(resetCompletion{operation: "reset-operation", err: errors.New("reset write failed")})
+	request := controllerCommand("operation-status")
+	request.OperationID = "reset-operation"
+	if response := c.handle(request); response.State != "failed" || response.Error != "reset write failed" {
+		t.Fatalf("reset failure receipt = %+v", response)
 	}
-	<-done
+}
+
+func TestResetRequiresSavedActivity(t *testing.T) {
+	for _, failure := range []string{"calendar", "checkpoint"} {
+		t.Run(failure, func(t *testing.T) {
+			c := testController(t)
+			c.completed = make(chan resetCompletion, 1)
+			start := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+			now := start.Add(time.Minute)
+			c.tracker.now = func() time.Time { return now }
+			c.readClockSample = func() (system.ClockSample, error) {
+				return testClockSample(now.UTC(), 600, "boot"), nil
+			}
+			c.observe(true)
+			session := activeSessionBetween(start)
+			session.SessionID, session.SliceID = "tracked", sliceID("tracked", start)
+			session.SiteKnown = true
+			c.tracker.currentSession = session
+			if err := c.tracker.forcePersistActiveSession(); err != nil {
+				t.Fatal(err)
+			}
+			cause := errors.New("cannot save before reset")
+			if failure == "calendar" {
+				session.calendar = &sessionCalendar{dayBounds: func(time.Time) (time.Time, time.Time, error) {
+					return time.Time{}, time.Time{}, cause
+				}}
+			} else {
+				c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error { return cause }
+			}
+			req := controllerCommand("reset")
+			preview := c.handle(req)
+			var confirmation struct {
+				Token string `json:"confirm_token"`
+			}
+			if !preview.OK || json.Unmarshal(preview.Data, &confirmation) != nil || confirmation.Token == "" {
+				t.Fatalf("reset preview = %+v", preview)
+			}
+			req.Confirm, req.ConfirmToken = true, confirmation.Token
+			response := c.handle(req)
+			if c.busy {
+				c.finishReset(<-c.completed)
+				t.Fatal("reset started despite unsaved activity")
+			}
+			if response.OK || response.State != "failed" || !strings.Contains(response.Error, cause.Error()) || len(c.operations) != 0 {
+				t.Fatalf("reset response = %+v, operations = %v", response, c.operations)
+			}
+			if generation, err := storage.GetDataGeneration(); err != nil || generation != 0 {
+				t.Fatalf("generation changed to %d, err = %v", generation, err)
+			}
+
+			// A calendar failure recovers the last heartbeat. A failed
+			// checkpoint retries the pending interval on the next flush.
+			if failure == "calendar" {
+				c.observe(false)
+			} else if len(c.tracker.pendingSessions) != 1 {
+				t.Fatal("failed reset lost pending activity")
+			}
+			c.tracker.writeCheckpoint = nil
+			if retry := c.handle(controllerCommand("flush")); !retry.OK {
+				t.Fatalf("retry failed: %+v", retry)
+			}
+			if saved, err := storage.GetSessionsPaginated(10, 0, "", ""); err != nil || len(saved) != 1 || saved[0].DurationSecs != 60 {
+				t.Fatalf("retry stored %+v, err = %v", saved, err)
+			}
+		})
+	}
 }

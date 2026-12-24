@@ -229,18 +229,61 @@ func createPrivateUpdateDirectory(path string) error {
 	return err
 }
 
+const updateTrackingNoticeFile = "update-tracking-pending"
+
+func updateTrackingNoticePath() (string, error) {
+	dir := GetInstallDir()
+	if dir == "" {
+		return "", fmt.Errorf("APPDATA environment variable not set")
+	}
+	return filepath.Join(dir, updateTrackingNoticeFile), nil
+}
+
+// RecordUpdateTrackingNotice records that the updater stopped the daemon.
+// It outlives the CLI if a silent installer exits before restoring tracking.
+func RecordUpdateTrackingNotice() error {
+	path, err := updateTrackingNoticePath()
+	if err != nil {
+		return err
+	}
+	return WritePrivateFileAtomic(path, func(io.Writer) error { return nil })
+}
+
+func HasUpdateTrackingNotice() bool {
+	path, err := updateTrackingNoticePath()
+	if err != nil {
+		return false
+	}
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func ClearUpdateTrackingNotice() error {
+	path, err := updateTrackingNoticePath()
+	if err != nil {
+		return err
+	}
+	if err := validatePrivateFilePath(path); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // StartUpdateDaemon restarts only the image identified by the authenticated
 // daemon endpoint. It never searches PATH or replaces installation files.
-func StartUpdateDaemon(path string) error {
+func StartUpdateDaemon(path string) (uint32, error) {
 	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Base(path), DaemonProcessName) {
-		return fmt.Errorf("invalid daemon restart path")
+		return 0, fmt.Errorf("invalid daemon restart path")
 	}
 	command := exec.Command(path)
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP}
 	if err := command.Start(); err != nil {
-		return err
+		return 0, err
 	}
-	return command.Process.Release()
+	return uint32(command.Process.Pid), command.Process.Release()
 }
 
 func lockVerifiedInstaller(path, expectedSHA string) (*os.File, error) {

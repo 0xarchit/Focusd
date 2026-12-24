@@ -94,25 +94,35 @@ func EnableAutoStart() error {
 		return err
 	}
 
-	linkPath := getStartupLinkPath()
+	daemonPath := getInstalledDaemonPath()
+	return enableAutoStart(getStartupLinkPath(), func() error {
+		key, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
+		if err != nil {
+			return fmt.Errorf("failed to open or create registry run key: %w", err)
+		}
+		defer key.Close()
+
+		val := fmt.Sprintf(`"%s"`, daemonPath)
+		if err := key.SetStringValue(appName, val); err != nil {
+			return fmt.Errorf("failed to write registry run value: %w", err)
+		}
+		return nil
+	}, os.Remove)
+}
+
+// enableAutoStart writes the Run value before touching the legacy startup
+// shortcut. The old order deleted the shortcut first, so a failed registry
+// write left the user with no autostart at all. The writer and remover are
+// injected so the ordering can be tested without touching the real registry.
+func enableAutoStart(linkPath string, writeRunValue func() error, removeShortcut func(string) error) error {
+	if err := writeRunValue(); err != nil {
+		return err
+	}
 	if linkPath != "" {
-		if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+		if err := removeShortcut(linkPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("failed to remove legacy startup shortcut: %w", err)
 		}
 	}
-
-	daemonPath := getInstalledDaemonPath()
-	key, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
-	if err != nil {
-		return fmt.Errorf("failed to open or create registry run key: %w", err)
-	}
-	defer key.Close()
-
-	val := fmt.Sprintf(`"%s"`, daemonPath)
-	if err := key.SetStringValue(appName, val); err != nil {
-		return fmt.Errorf("failed to write registry run value: %w", err)
-	}
-
 	return nil
 }
 

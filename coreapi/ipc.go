@@ -3,6 +3,7 @@ package coreapi
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -11,6 +12,26 @@ import (
 
 const IPCAddress = "127.0.0.1:48321"
 
+// ipcCallTimeout bounds dialing and each IPC envelope exchange. The daemon can
+// spend longer than this persisting tracked data, so a timeout means the
+// outcome is uncertain - not that the daemon is gone. Callers must check
+// daemon state before treating it as unreachable. A variable so tests can
+// exercise the deadline without waiting the production budget.
+var ipcCallTimeout = 5 * time.Second
+
+// ErrDaemonStopped reports that no live daemon owns the endpoint. Call returns
+// it only before sending the request.
+var ErrDaemonStopped = errors.New("focusd daemon is not running")
+
+// IPCOutcomeError means that sending began but no matching reply confirmed
+// the request outcome. The daemon may still have applied the request.
+type IPCOutcomeError struct {
+	Err error
+}
+
+func (e *IPCOutcomeError) Error() string { return e.Err.Error() }
+func (e *IPCOutcomeError) Unwrap() error { return e.Err }
+
 func SendIPCCmd(cmd string) bool {
 	response, err := Call(Request{Command: cmd})
 	return err == nil && response.OK
@@ -18,17 +39,39 @@ func SendIPCCmd(cmd string) bool {
 
 // Call authenticates to the current profile owner without a fixed-port fallback.
 func Call(request Request) (Response, error) {
+	return call(request, time.Time{})
+}
+
+// CallWithTimeout caps the combined dial and exchange by a single budget.
+func CallWithTimeout(request Request, timeout time.Duration) (Response, error) {
+	return call(request, time.Now().Add(timeout))
+}
+
+func call(request Request, deadline time.Time) (Response, error) {
+	phaseDeadline := func() time.Time {
+		phase := time.Now().Add(ipcCallTimeout)
+		if !deadline.IsZero() && deadline.Before(phase) {
+			return deadline
+		}
+		return phase
+	}
 	var response Response
 	endpoint, err := ReadEndpoint()
 	if err != nil {
 		return response, err
 	}
+	if request.Generation != "" && request.Generation != endpoint.Generation {
+		return response, fmt.Errorf("daemon generation changed")
+	}
+	if err := verifyEndpointProcess(endpoint); err != nil {
+		if errors.Is(err, ErrDaemonStopped) {
+			discardStaleEndpoint(endpoint)
+		}
+		return response, err
+	}
 	token, err := loadIPCToken()
 	if err != nil {
 		return response, err
-	}
-	if request.Generation != "" && request.Generation != endpoint.Generation {
-		return response, fmt.Errorf("daemon generation changed")
 	}
 	if request.Version != 0 && request.Version != ProtocolVersion {
 		return response, fmt.Errorf("unsupported IPC protocol version %d", request.Version)
@@ -44,29 +87,47 @@ func Call(request Request) (Response, error) {
 	if err := ValidateRequest(request); err != nil {
 		return response, err
 	}
-	conn, err := net.DialTimeout("tcp", endpoint.Address, 5*time.Second)
+	dial := net.Dialer{Deadline: phaseDeadline()}
+	conn, err := dial.Dial("tcp", endpoint.Address)
 	if err != nil {
+		// A failed dial alone says nothing about process liveness.
+		if stateErr := verifyEndpointProcess(endpoint); errors.Is(stateErr, ErrDaemonStopped) {
+			discardStaleEndpoint(endpoint)
+			return response, stateErr
+		}
 		return response, err
 	}
 	defer conn.Close()
 
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	// The token is written only after the connected socket is bound to the
+	// published daemon, never merely because the advertised PID was alive.
+	if err := verifyConnectedPeer(conn, endpoint); err != nil {
+		return response, fmt.Errorf("refusing to send the IPC token: %w", err)
+	}
+	if err := conn.SetDeadline(phaseDeadline()); err != nil {
 		return response, err
 	}
 
 	if err := writeEnvelope(conn, request); err != nil {
-		return response, err
+		return response, &IPCOutcomeError{Err: err}
 	}
 	if err := readEnvelope(conn, &response); err != nil {
-		return response, err
+		return response, &IPCOutcomeError{Err: err}
 	}
 	if response.Version != ProtocolVersion || response.Generation != request.Generation || response.RequestID != request.RequestID {
-		return response, fmt.Errorf("daemon response identity does not match request")
+		return response, &IPCOutcomeError{Err: errors.New("daemon response identity does not match request")}
 	}
 	if !response.OK {
 		return response, &RPCError{Response: response}
 	}
 	return response, nil
+}
+
+// discardStaleEndpoint removes discovery only while it still describes the
+// endpoint that just failed. A daemon that restarted in the meantime published
+// a new generation and keeps its own file.
+func discardStaleEndpoint(endpoint Endpoint) {
+	_ = RemoveEndpoint(endpoint.Generation)
 }
 
 // IPCCommandNeedsToken reports whether a command mutates daemon state and must
