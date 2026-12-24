@@ -381,6 +381,60 @@ func TestRestoreTrackingRequiresHealthyDaemonInExpectedLocation(t *testing.T) {
 	}
 }
 
+func TestRestoreTrackingUsesProfileLockWhenProcessLookupFails(t *testing.T) {
+	for _, release := range []bool{true, false} {
+		name := "owner exits"
+		if !release {
+			name = "owner remains"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("APPDATA", t.TempDir())
+			lock, err := system.AcquireProfileLock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = lock.Close() })
+
+			control, _, _, _ := fakeShutdown(t)
+			lookupErr := errors.New("same-name process image lookup failed")
+			control.count = func(string, string) (int, error) { return 0, lookupErr }
+			wait := control.wait
+			released, started := false, false
+			control.wait = func(delay time.Duration) {
+				wait(delay)
+				if release && !released {
+					if err := lock.Close(); err != nil {
+						t.Fatal(err)
+					}
+					released = true
+				}
+			}
+			endpoint, _ := control.endpoint()
+			control.start = func(path string) (uint32, error) {
+				if !released || path != endpoint.ExePath {
+					t.Fatalf("started %q before the profile was free", path)
+				}
+				started = true
+				return uint32(endpoint.PID), nil
+			}
+			control.probe = func(coreapi.Request, time.Duration) (coreapi.Response, error) {
+				data, _ := json.Marshal(endpoint)
+				return coreapi.Response{OK: true, Generation: endpoint.Generation, Data: data}, nil
+			}
+
+			startTime := control.now()
+			err = control.restoreTracking(endpoint.ExePath)
+			if release {
+				if err != nil || !started {
+					t.Fatalf("tracking was not restored after the profile became free: %v", err)
+				}
+			} else if started || !errors.Is(err, errRecoveryExitUnconfirmed) || control.now().Sub(startTime) < time.Minute {
+				t.Fatalf("expected a bounded wait without restarting, got %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoveryReadinessUsesRemainingBudget(t *testing.T) {
 	control, _, _, _ := fakeShutdown(t)
 	start := control.now()

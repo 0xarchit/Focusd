@@ -186,7 +186,9 @@ func (control shutdownControl) waitForExit(directory string, includeTerminals bo
 }
 
 func (control shutdownControl) restoreTracking(exePath string) error {
-	if err := control.waitForExit(filepath.Dir(exePath), false, time.Minute); err != nil {
+	recovery := control
+	recovery.count = control.countForRecovery
+	if err := recovery.waitForExit(filepath.Dir(exePath), false, time.Minute); err != nil {
 		return fmt.Errorf("%w (%w)", errRecoveryExitUnconfirmed, err)
 	}
 	_, err := control.start(exePath)
@@ -197,6 +199,24 @@ func (control shutdownControl) restoreTracking(exePath string) error {
 		return fmt.Errorf("restarted Focusd did not become ready: %w. %w", err, errTrackingNeedsStart)
 	}
 	return nil
+}
+
+func (control shutdownControl) countForRecovery(name, directory string) (int, error) {
+	count, err := control.count(name, directory)
+	if err == nil || count > 0 {
+		return count, nil
+	}
+	// An unresolved same-name process can belong to another profile. Use the
+	// profile writer lock during recovery to tell whether this profile is free.
+	// The replacement daemon must acquire the same lock before opening SQLite.
+	lock, lockErr := system.AcquireProfileLock()
+	if errors.Is(lockErr, system.ErrProfileInUse) {
+		return 1, nil
+	}
+	if lockErr != nil {
+		return 0, errors.Join(err, lockErr)
+	}
+	return 0, lock.Close()
 }
 
 func (control shutdownControl) waitForReady(exePath string) (int, error) {
