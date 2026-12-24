@@ -216,3 +216,44 @@ func TestStartupAfterForwardClockChangeUsesObservedHeartbeat(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupAfterBackwardStepBeforeSessionCreationBoundsHeartbeat(t *testing.T) {
+	c := testController(t)
+	now := time.Now()
+	start := now.Add(time.Date(2026, 10, 18, 12, 0, 0, 0, time.Local).Sub(now))
+	// Observe ran before the wall clock stepped backward and the session began.
+	accepted := start.Add(20 * time.Second).UTC()
+	c.readClockSample = func() (system.ClockSample, error) {
+		return testClockSample(accepted, 600, "boot-a"), nil
+	}
+	c.observe(true)
+	c.tracker.now = func() time.Time { return start.Add(2 * time.Second) }
+	c.tracker.startSession(activeSession{AppName: "Editor", ExeName: "editor.exe", SiteKnown: true}, start)
+	if err := c.tracker.forcePersistActiveSession(); err != nil {
+		t.Fatal(err)
+	}
+	wantEnd := start.Add(2 * time.Second)
+	heartbeat, err := storage.GetActiveSession()
+	if err != nil || heartbeat == nil || !heartbeat.LastSeen.Equal(wantEnd) {
+		t.Errorf("saved heartbeat = %+v, err = %v; want %s", heartbeat, err, wantEnd)
+	}
+
+	// Restart after the wall clock has passed both timestamps. Recovery must
+	// trust the elapsed-time heartbeat written before the crash.
+	guard, err := NewClockGuard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restart := accepted.Add(time.Minute)
+	c.guard = guard
+	c.needsRecovery = true
+	c.tracker = &Tracker{controller: c, now: func() time.Time { return restart }}
+	c.readClockSample = func() (system.ClockSample, error) {
+		return testClockSample(restart, 20, "boot-b"), nil
+	}
+	c.observe(true)
+	sessions, err := storage.GetSessionsPaginated(10, 0, "", "")
+	if err != nil || len(sessions) != 1 || sessions[0].DurationSecs != 2 || !sessions[0].EndTime.Equal(wantEnd) {
+		t.Fatalf("recovered = %+v, err = %v; want 2s ending at %s", sessions, err, wantEnd)
+	}
+}

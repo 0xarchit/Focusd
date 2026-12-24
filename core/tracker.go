@@ -288,17 +288,17 @@ func (t *Tracker) writeActiveSession(force bool) error {
 	}
 	var record *storage.ActiveSessionRecord
 	if t.currentSession != nil {
-		lastSeen := now
+		start := t.currentSession.StartTime
+		// The wall clock can step between Observe and session creation.
+		// Bound the heartbeat by both elapsed activity and the accepted sample.
+		lastSeen := start.Round(0).Add(max(now.Sub(start), 0))
 		if t.controller != nil && t.controller.guard != nil {
-			if accepted := t.controller.guard.State().Accepted; accepted != nil {
-				// A wall-clock reading taken after Observe can already have
-				// stepped. Persist the accepted observation as the heartbeat.
+			if accepted := t.controller.guard.State().Accepted; accepted != nil && accepted.WallUTC.Before(lastSeen) {
 				lastSeen = accepted.WallUTC
 			}
 		}
-		if lastSeen.Before(t.currentSession.StartTime) {
-			// A newly started session can postdate the accepted observation.
-			lastSeen = t.currentSession.StartTime
+		if lastSeen.Before(start) {
+			lastSeen = start.Round(0)
 		}
 		record = &storage.ActiveSessionRecord{
 			SessionID:   t.currentSession.SessionID,
