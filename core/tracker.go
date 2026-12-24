@@ -607,41 +607,43 @@ func (t *Tracker) applyPoll(obs *pollObservation) {
 	identity := system.ResolveIdentity(obs.exeName, obs.exePath)
 	displayName := system.ResolveDisplayName(identity.AppID, identity.ExeName, identity.DisplayName)
 
-	sessionID, err := randomClockID()
-	if err != nil {
-		log.Printf("ERROR: session identity unavailable: %v", err)
-		return
-	}
 	generation, err := storage.GetDataGeneration()
 	if err != nil {
 		log.Printf("ERROR: data generation unavailable: %v", err)
 		return
 	}
-	started := t.clock()
-	var calendar *sessionCalendar
-	date := dateStr(started)
-	if t.calendarFactory != nil {
-		calendar, err = t.calendarFactory()
-		if err == nil {
-			date, err = calendar.date(started)
-		}
-		if err != nil {
-			t.calendarErr = err
-			return
-		}
-	}
-	t.currentSession = &activeSession{
-		calendar:    calendar,
+	t.startSession(activeSession{
 		PrivacyMode: system.GetPrivacyMode(),
-		SessionID:   sessionID, SliceID: sliceID(sessionID, started), SiteName: classified.SiteName, SiteKnown: true, Generation: generation,
+		SiteName:    classified.SiteName, SiteKnown: true, Generation: generation,
 		AppName:     displayName,
 		ExeName:     obs.exeName,
 		ExePath:     obs.exePath,
 		AppID:       obs.appID,
 		WindowTitle: stored,
-		StartTime:   started,
-		Date:        date,
+	}, t.clock())
+}
+
+// startSession starts a distinct interval from an already classified
+// foreground observation. Caller holds t.mu.
+func (t *Tracker) startSession(s activeSession, started time.Time) {
+	id, err := randomClockID()
+	if err != nil {
+		log.Printf("ERROR: session identity unavailable: %v", err)
+		return
 	}
+	s.SessionID, s.SliceID = id, sliceID(id, started)
+	s.StartTime, s.Date = started, dateStr(started)
+	if s.calendar == nil && t.calendarFactory != nil {
+		s.calendar, err = t.calendarFactory()
+	}
+	if err == nil && s.calendar != nil {
+		s.Date, err = s.calendar.date(started)
+	}
+	if err != nil {
+		t.calendarErr = err
+		return
+	}
+	t.currentSession = &s
 }
 
 // privateWindowLabel is the placeholder stored for a private browsing session.
@@ -690,13 +692,12 @@ func (t *Tracker) closeCurrentSessionAt(end time.Time) {
 // reconcileWallSeconds decides how many seconds to bill for an interval whose
 // stored boundaries are wall clock but whose elapsed time may have come from
 // the monotonic clock. Windows steps the wall clock (typically just after
-// resume), and the two then disagree. The boundaries win because storage
-// rejects a duration that disagrees with them; a disagreement beyond the clock
-// guard's tolerance means the wall jump itself is not trusted and the real
-// elapsed time wins instead.
+// resume), and the two then disagree. Keep the stored boundaries for small
+// differences. A larger step between clock observations needs the same
+// elapsed-time bound as one seen by the clock guard.
 func reconcileWallSeconds(wallSeconds int64, elapsed time.Duration) int64 {
 	seconds := int64(elapsed / time.Second)
-	tolerance := int64(ClockChangeTolerance / time.Second)
+	tolerance := int64(sessionClockTolerance / time.Second)
 	if wallSeconds-seconds > tolerance || seconds-wallSeconds > tolerance {
 		return seconds
 	}

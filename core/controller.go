@@ -352,15 +352,24 @@ func (c *daemonController) observe(startup bool) {
 		}
 		c.needsRecovery = false
 	}
-	if event.Slept || event.ZoneChanged || event.Discontinuity {
+	if event.Slept || event.ZoneChanged || event.Discontinuity || event.Adjusted {
+		resume := event.Adjusted && !storage.IsPaused()
 		c.tracker.mu.Lock()
+		previous := c.tracker.currentSession
 		c.tracker.closeCurrentSessionAt(event.LastSafe)
+		if resume && previous != nil && c.tracker.calendarErr == nil {
+			// Keep the foreground observation until the next poll. A new
+			// identity avoids a duplicate slice if the clock moved back.
+			c.tracker.startSession(*previous, sample.WallUTC.Local())
+		}
 		c.tracker.mu.Unlock()
 		if c.checkCalendarFault() {
 			return
 		}
 		_ = c.tracker.flushPendingSessions()
-		c.reminders.setPresent(time.Now(), false)
+		if !resume {
+			c.reminders.setPresent(time.Now(), false)
+		}
 	}
 	c.sample = sample
 	c.fault = ""
@@ -676,9 +685,17 @@ func (c *daemonController) requestReset(request coreapi.Request, response coreap
 		response.Error = "clock changed after reset confirmation; review again"
 		return response
 	}
-	if !c.guarded {
-		_ = c.tracker.flushCurrentSession()
-		_ = c.tracker.flushPendingSessions()
+	// The backup only includes committed activity. Do not start the reset
+	// worker while the current interval or pending sessions are unsaved.
+	if err := c.tracker.flushCurrentSession(); err != nil {
+		response.State = "failed"
+		response.Error = fmt.Sprintf("close current activity before backup: %v", err)
+		return response
+	}
+	if err := c.tracker.flushPendingSessions(); err != nil {
+		response.State = "failed"
+		response.Error = fmt.Sprintf("save tracked activity before backup: %v", err)
+		return response
 	}
 	c.busy = true
 	operation := request.RequestID

@@ -29,6 +29,8 @@ func TestWallClockStepMatrix(t *testing.T) {
 		{"forward +1.4s", 1400 * time.Millisecond, 601},
 		{"forward +2.3s", 2300 * time.Millisecond, 602},
 		{"backward -2s", -2 * time.Second, 598},
+		{"backward -20s", -20 * time.Second, 600},
+		{"forward +20s", 20 * time.Second, 600},
 		{"backward -121s", -121 * time.Second, 600},
 		{"forward +6.6h", 6*time.Hour + 36*time.Minute, 600},
 	}
@@ -44,8 +46,8 @@ func TestWallClockStepMatrix(t *testing.T) {
 			delta := monotonicSeconds - wallSeconds
 			accepted := delta >= -1 && delta <= 1
 
-			// The fix: the stored boundaries win, and a jump larger than the
-			// clock guard tolerates is rebased on the real elapsed time.
+			// Small differences follow the stored boundaries. Larger steps
+			// are rebased on actual elapsed time.
 			billed := int(reconcileWallSeconds(wallSeconds, elapsed))
 			if billed != tc.wantSeconds {
 				t.Fatalf("billed duration = %d seconds; want %d", billed, tc.wantSeconds)

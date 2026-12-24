@@ -200,6 +200,50 @@ func TestInstallerShutdownDaemonExitTimeout(t *testing.T) {
 	}
 }
 
+func TestInstallerShutdownKeepsWarningWhenExitCheckFails(t *testing.T) {
+	for _, state := range []string{"failed", "guarded"} {
+		t.Run(state, func(t *testing.T) {
+			control, _, _, daemons := fakeShutdown(t)
+			call, count := control.call, control.count
+			control.call = func(request coreapi.Request) (coreapi.Response, error) {
+				response, err := call(request)
+				if request.Command == "stop" {
+					response.State = state
+					response.Error = "activity could not be saved"
+					if state == "guarded" {
+						// Older daemons acknowledged the stop with an RPC error.
+						response.OK = false
+						err = &coreapi.RPCError{Response: response}
+					}
+				}
+				return response, err
+			}
+			checkErr := errors.New("process snapshot failed")
+			control.count = func(name, directory string) (int, error) {
+				if *daemons == 0 && name == "focusd.exe" {
+					return 0, checkErr
+				}
+				return count(name, directory)
+			}
+			control.start = func(string) (uint32, error) { return 42, nil }
+			control.probe = func(coreapi.Request, time.Duration) (coreapi.Response, error) {
+				endpoint, _ := control.endpoint()
+				data, _ := json.Marshal(endpoint)
+				return coreapi.Response{OK: true, Generation: endpoint.Generation, Data: data}, nil
+			}
+			var warnings []string
+			control.stopWarn = func(warning string) { warnings = append(warnings, warning) }
+			err := control.prepare(`C:\Focusd`)
+			if !errors.Is(err, checkErr) || !errors.Is(err, errTrackingRestored) {
+				t.Fatalf("expected cancellation and restoration, got %v", err)
+			}
+			if len(warnings) != 1 || warnings[0] != "activity could not be saved" {
+				t.Fatalf("shutdown warnings = %q", warnings)
+			}
+		})
+	}
+}
+
 func TestInstallerShutdownRejectsRelativeDirectory(t *testing.T) {
 	control, _, _, _ := fakeShutdown(t)
 	if err := control.prepare(`Focusd`); err == nil {

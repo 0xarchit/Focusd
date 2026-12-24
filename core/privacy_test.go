@@ -1,11 +1,43 @@
 package core
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"focusd/storage"
 	"focusd/system"
 )
+
+func TestMalformedConfigRedactsPersistedActivityOnColdStart(t *testing.T) {
+	dir := setupTestDB(t)
+	path := filepath.Join(dir, "focusd", "config.json")
+	if err := os.WriteFile(path, []byte(`{"privacy_mode":"strict","pomodoro_minutes":"25"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+	tracker := &Tracker{now: func() time.Time { return now }}
+	tracker.applyPoll(&pollObservation{exeName: "chrome.exe", appID: "chrome|test", title: "Sensitive document - GitHub - Google Chrome"})
+	now = now.Add(time.Minute)
+	if err := tracker.flushForRead(); err != nil {
+		t.Fatal(err)
+	}
+	active, err := storage.GetActiveSession()
+	if err != nil || active == nil || active.WindowTitle != "[redacted]" || active.SiteName != "" || !active.SiteKnown {
+		t.Fatalf("active metadata = %+v, err = %v", active, err)
+	}
+	if err := tracker.flushCurrentSession(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.flushPendingSessions(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := storage.GetSessionsPaginated(10, 0, "", "")
+	if err != nil || len(rows) != 1 || rows[0].WindowTitle != "[redacted]" || rows[0].SiteName != "" || !rows[0].SiteKnown {
+		t.Fatalf("saved metadata = %+v, err = %v", rows, err)
+	}
+}
 
 func TestIsPrivateWindowTitle(t *testing.T) {
 	private := []string{

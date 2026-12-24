@@ -206,3 +206,46 @@ func TestInvalidExplicitPrivacyModeFailsClosed(t *testing.T) {
 		t.Fatal("invalid explicit privacy mode allowed title capture")
 	}
 }
+
+func TestUnreadableConfigProtectsPrivacyAndRejectsUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"invalid timer type", `{"privacy_mode":"strict","pomodoro_minutes":"25","app_time_limits":{"editor":40}}`},
+		{"truncated", `{"redact_titles":true,`},
+		{"null", "null"},
+		{"oversized", strings.Repeat(" ", maxConfigBytes+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(setupConfigEnv(t), "focusd", "config.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if GetPrivacyMode() != PrivacyModeStrict || !GetRedactTitles() {
+				t.Error("unreadable settings allowed title capture")
+			}
+			if err := SetIdleThreshold(10); err == nil {
+				t.Error("updated settings without reading the existing file")
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != tc.body {
+				t.Fatalf("existing settings changed, read error %v", err)
+			}
+
+			// A valid replacement must be usable without restarting Focusd.
+			const repaired = `{"privacy_mode":"categories","app_time_limits":{"editor":40}}`
+			if err := os.WriteFile(path, []byte(repaired), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := SetIdleThreshold(10); err != nil {
+				t.Fatal(err)
+			}
+			if GetPrivacyMode() != PrivacyModeCategories || GetAppTimeLimits()["editor"] != 40 || GetIdleThresholdMinutes() != 10 {
+				t.Fatal("settings did not recover after repair")
+			}
+		})
+	}
+}

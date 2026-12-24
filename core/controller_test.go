@@ -440,3 +440,69 @@ func TestStopDuringResetPreservesFailureReceipt(t *testing.T) {
 		t.Fatalf("reset failure receipt = %+v", response)
 	}
 }
+
+func TestResetRequiresSavedActivity(t *testing.T) {
+	for _, failure := range []string{"calendar", "checkpoint"} {
+		t.Run(failure, func(t *testing.T) {
+			c := testController(t)
+			c.completed = make(chan resetCompletion, 1)
+			start := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+			now := start.Add(time.Minute)
+			c.tracker.now = func() time.Time { return now }
+			c.readClockSample = func() (system.ClockSample, error) {
+				return testClockSample(now.UTC(), 600, "boot"), nil
+			}
+			c.observe(true)
+			session := activeSessionBetween(start)
+			session.SessionID, session.SliceID = "tracked", sliceID("tracked", start)
+			session.SiteKnown = true
+			c.tracker.currentSession = session
+			if err := c.tracker.forcePersistActiveSession(); err != nil {
+				t.Fatal(err)
+			}
+			cause := errors.New("cannot save before reset")
+			if failure == "calendar" {
+				session.calendar = &sessionCalendar{dayBounds: func(time.Time) (time.Time, time.Time, error) {
+					return time.Time{}, time.Time{}, cause
+				}}
+			} else {
+				c.tracker.writeCheckpoint = func([]*storage.Session, *storage.ActiveSessionRecord) error { return cause }
+			}
+			req := controllerCommand("reset")
+			preview := c.handle(req)
+			var confirmation struct {
+				Token string `json:"confirm_token"`
+			}
+			if !preview.OK || json.Unmarshal(preview.Data, &confirmation) != nil || confirmation.Token == "" {
+				t.Fatalf("reset preview = %+v", preview)
+			}
+			req.Confirm, req.ConfirmToken = true, confirmation.Token
+			response := c.handle(req)
+			if c.busy {
+				c.finishReset(<-c.completed)
+				t.Fatal("reset started despite unsaved activity")
+			}
+			if response.OK || response.State != "failed" || !strings.Contains(response.Error, cause.Error()) || len(c.operations) != 0 {
+				t.Fatalf("reset response = %+v, operations = %v", response, c.operations)
+			}
+			if generation, err := storage.GetDataGeneration(); err != nil || generation != 0 {
+				t.Fatalf("generation changed to %d, err = %v", generation, err)
+			}
+
+			// A calendar failure recovers the last heartbeat. A failed
+			// checkpoint retries the pending interval on the next flush.
+			if failure == "calendar" {
+				c.observe(false)
+			} else if len(c.tracker.pendingSessions) != 1 {
+				t.Fatal("failed reset lost pending activity")
+			}
+			c.tracker.writeCheckpoint = nil
+			if retry := c.handle(controllerCommand("flush")); !retry.OK {
+				t.Fatalf("retry failed: %+v", retry)
+			}
+			if saved, err := storage.GetSessionsPaginated(10, 0, "", ""); err != nil || len(saved) != 1 || saved[0].DurationSecs != 60 {
+				t.Fatalf("retry stored %+v, err = %v", saved, err)
+			}
+		})
+	}
+}

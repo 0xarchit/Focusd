@@ -146,3 +146,57 @@ func TestChangePomodoroDoesNotStopReplacementAfterStaleEndpoint(t *testing.T) {
 		t.Fatalf("a stale endpoint caused the replacement timer to stop: %+v", state)
 	}
 }
+
+func TestChangePomodoroStopsOnlyOriginalTimerAfterStaleEndpoint(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "unchanged"
+		if replace {
+			name = "replaced"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupTestDB(t)
+			originalEndpoint, originalCall := pomodoroEndpoint, pomodoroCall
+			t.Cleanup(func() { pomodoroEndpoint, pomodoroCall = originalEndpoint, originalCall })
+			if err := coreapi.StartPomodoro(25); err != nil {
+				t.Fatal(err)
+			}
+			original := coreapi.LoadPomodoroStateFresh()
+			if original.TimerID == "" {
+				t.Fatal("new timer has no identity")
+			}
+			pomodoroEndpoint = func() (coreapi.Endpoint, error) {
+				return coreapi.Endpoint{Generation: "stale"}, nil
+			}
+			pomodoroCall = func(req coreapi.Request) (coreapi.Response, error) {
+				if req.Command != "timer-stop" || req.Generation != "stale" {
+					t.Fatalf("unexpected request %+v", req)
+				}
+				if replace {
+					if err := coreapi.StopPomodoro(); err != nil {
+						t.Fatal(err)
+					}
+					if err := coreapi.StartPomodoro(25); err != nil {
+						t.Fatal(err)
+					}
+					// Reproduce both starts landing on the same clock tick.
+					replacement := coreapi.LoadPomodoroStateFresh()
+					replacement.StartTime = original.StartTime
+					replacement.InterruptTicks = original.InterruptTicks
+					if err := coreapi.SavePomodoroState(replacement); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return coreapi.Response{}, coreapi.ErrDaemonStopped
+			}
+			err := ChangePomodoro(false, 0)
+			state := coreapi.LoadPomodoroStateFresh()
+			if replace {
+				if !errors.Is(err, coreapi.ErrDaemonStopped) || !state.Active || state.TimerID == original.TimerID {
+					t.Fatalf("replacement timer = %+v, err = %v", state, err)
+				}
+			} else if err != nil || state.Active {
+				t.Fatalf("offline timer = %+v, err = %v", state, err)
+			}
+		})
+	}
+}

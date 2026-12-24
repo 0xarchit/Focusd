@@ -47,9 +47,15 @@ var (
 // owns the profile while changing a timer with the daemon stopped.
 func ChangePomodoro(start bool, minutes int) error {
 	command := "timer-stop"
+	var original string
 	if start {
 		command = "timer-start"
+	} else {
+		// A missing or unreadable snapshot rules out a stale-endpoint
+		// fallback, but the running daemon can still handle the request.
+		original, _ = coreapi.ReadStoredPomodoro()
 	}
+	var stoppedErr error
 	if endpoint, err := pomodoroEndpoint(); err == nil {
 		response, err := pomodoroCall(coreapi.Request{Command: command, DurationMinutes: minutes, Generation: endpoint.Generation})
 		if err == nil {
@@ -66,20 +72,30 @@ func ChangePomodoro(start bool, minutes int) error {
 		}
 		// Call only reports ErrDaemonStopped before sending. A lost reply
 		// may follow a committed change, so replay could modify another timer.
-		if !errors.Is(err, coreapi.ErrDaemonStopped) {
+		var uncertain *coreapi.IPCOutcomeError
+		if errors.As(err, &uncertain) || !errors.Is(err, coreapi.ErrDaemonStopped) {
 			return fmt.Errorf("timer change outcome is unknown: %w", err)
 		}
-		if !start {
-			// Offline stop targets the current timer. The timer may have
-			// changed while the daemon endpoint was being checked.
+		if !start && original == "" {
 			return err
 		}
+		stoppedErr = err
 	}
 	profileLock, err := system.AcquireProfileLock()
 	if err != nil {
 		return fmt.Errorf("timer writer is busy: %w", err)
 	}
 	defer profileLock.Close()
+	if !start && stoppedErr != nil {
+		stopped, err := coreapi.StopPomodoroIfUnchanged(original)
+		if err != nil {
+			return err
+		}
+		if !stopped {
+			return fmt.Errorf("%w: timer changed during shutdown, check the current timer", stoppedErr)
+		}
+		return nil
+	}
 	guard, err := NewClockGuard()
 	if err != nil {
 		return err

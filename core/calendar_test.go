@@ -44,6 +44,41 @@ func TestSessionCalendarDSTKeepsActualDayLength(t *testing.T) {
 	}
 }
 
+func TestCalendarSessionTotalsStayConsistentOnClose(t *testing.T) {
+	setupTestDB(t)
+	start := time.Date(2026, 12, 22, 12, 0, 0, 850000000, time.Local)
+	end := start.Add(7300 * time.Millisecond)
+	session := activeSessionBetween(start)
+	session.calendar = locationCalendar(time.Local)
+	session.SiteKnown = true
+	tracker := &Tracker{currentSession: session, now: func() time.Time { return end }}
+	if err := tracker.forcePersistActiveSession(); err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"live", "closed"} {
+		if phase == "closed" {
+			if err := tracker.flushCurrentSession(); err != nil {
+				t.Fatal(err)
+			}
+			if err := tracker.flushPendingSessions(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stats, err := storage.GetAppStatsInRange(session.Date, session.Date)
+		if err != nil || len(stats) != 1 {
+			t.Fatalf("%s stats = %+v, err = %v", phase, stats, err)
+		}
+		hours, err := storage.GetHourlyUsageToday(session.Date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The saved whole-second boundaries are 12:00:00 and 12:00:08.
+		if stats[0].TotalDurationSecs != 8 || hours[12] != 8 {
+			t.Errorf("%s daily = %ds, hourly = %ds, want 8s in both", phase, stats[0].TotalDurationSecs, hours[12])
+		}
+	}
+}
+
 func TestControllerZoneChangeClosesUnderCapturedCalendar(t *testing.T) {
 	c := testController(t)
 	start := time.Date(2026, 11, 21, 23, 30, 0, 0, time.UTC)

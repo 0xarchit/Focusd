@@ -1,6 +1,7 @@
 package coreapi
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"focusd/storage"
@@ -19,6 +20,7 @@ const defaultPomodoroMinutes = 25
 const MaxPomodoroMinutes = 1440
 
 type PomodoroState struct {
+	TimerID        string    `json:"timer_id,omitempty"`
 	Active         bool      `json:"active"`
 	StartTime      time.Time `json:"start_time"`
 	Duration       int       `json:"duration_minutes"`
@@ -36,9 +38,15 @@ func LoadPomodoroStateFresh() *PomodoroState {
 	return state
 }
 
+// ReadStoredPomodoro reads the exact timer record without migrating a legacy
+// file. A client can take this snapshot while the daemon owns the profile.
+func ReadStoredPomodoro() (string, error) {
+	return storage.GetConfig("pomodoro_state")
+}
+
 func LoadPomodoroStateRaw() (*PomodoroState, string) {
 	state := &PomodoroState{Duration: defaultPomodoroMinutes}
-	dataStr, err := storage.GetConfig("pomodoro_state")
+	dataStr, err := ReadStoredPomodoro()
 	if err == nil && dataStr != "" {
 		if err := json.Unmarshal([]byte(dataStr), state); err != nil {
 			// A partial decode can leave Active set from a corrupt record and
@@ -102,6 +110,8 @@ func StartPomodoro(minutes int) error {
 		}
 
 		state := &PomodoroState{
+			// Two same-duration timers can start in the same Windows clock tick.
+			TimerID:   rand.Text(),
 			Active:    true,
 			StartTime: time.Now(),
 			Duration:  minutes,
@@ -121,16 +131,16 @@ func StartPomodoro(minutes int) error {
 	return fmt.Errorf("failed to start pomodoro due to lock contention")
 }
 
+// StopPomodoroIfUnchanged makes one attempt against the observed timer.
+// Retrying with a fresh record could stop a replacement timer.
+func StopPomodoroIfUnchanged(expectedRaw string) (bool, error) {
+	return SavePomodoroStateCAS(expectedRaw, &PomodoroState{Duration: defaultPomodoroMinutes})
+}
+
 func StopPomodoro() error {
 	for i := 0; i < 5; i++ {
 		_, raw := LoadPomodoroStateRaw()
-		state := &PomodoroState{
-			Active:    false,
-			StartTime: time.Time{},
-			Duration:  defaultPomodoroMinutes,
-			Notified:  false,
-		}
-		ok, err := SavePomodoroStateCAS(raw, state)
+		ok, err := StopPomodoroIfUnchanged(raw)
 		if err != nil {
 			return err
 		}

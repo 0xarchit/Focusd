@@ -103,18 +103,22 @@ func defaultUserConfig() *UserConfig {
 	}
 }
 
-func loadFromDisk() {
+func loadFromDisk() error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	reloadFromDiskLocked(false)
+	err := reloadFromDiskLocked(false)
+	if err != nil {
+		log.Printf("WARN: could not load user config: %v", err)
+	}
+	return err
 }
 
 // reloadFromDiskLocked refreshes the in-memory config from disk. Caller holds
 // configMu. With force, the mtime fast path is skipped so a read-modify-write
 // always starts from the freshest file.
-func reloadFromDiskLocked(force bool) {
+func reloadFromDiskLocked(force bool) error {
 	configPath, err := getUserConfigPath()
-	if configPath != lastConfigPath {
+	if userConfig == nil || configPath != lastConfigPath {
 		userConfig = defaultUserConfig()
 		lastConfigPath = configPath
 		lastModTime = time.Time{}
@@ -122,71 +126,65 @@ func reloadFromDiskLocked(force bool) {
 		lastConfigHash = [32]byte{}
 		lastConfigCheck = time.Time{}
 	}
-	if err != nil || configPath == "" {
-		if userConfig == nil {
-			userConfig = defaultUserConfig()
-		}
-		return
+	if err != nil {
+		return err
 	}
 
 	fi, err := os.Stat(configPath)
 	if err != nil {
-		if userConfig == nil {
-			userConfig = defaultUserConfig()
+		lastConfigCheck = time.Time{}
+		if os.IsNotExist(err) {
+			return nil
 		}
-		return
+		return err
 	}
 
-	if !force && userConfig != nil && fi.ModTime().Equal(lastModTime) && fi.Size() == lastConfigSize && time.Since(lastConfigCheck) < configFingerprintInterval {
-		return
+	if !force && fi.ModTime().Equal(lastModTime) && fi.Size() == lastConfigSize && time.Since(lastConfigCheck) < configFingerprintInterval {
+		return nil
 	}
 
+	// Only successful reads can use the fast path. An invalid same-size
+	// replacement must not enable title capture on the next lookup.
+	lastConfigCheck = time.Time{}
+	data, err := readBoundedConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", configPath, err)
+	}
+	fingerprint := sha256.Sum256(data)
+	if !force && fingerprint == lastConfigHash {
+		lastModTime, lastConfigSize, lastConfigCheck = fi.ModTime(), fi.Size(), time.Now()
+		return nil
+	}
+
+	var temp *userConfigFile
+	if err := json.Unmarshal(data, &temp); err != nil {
+		return fmt.Errorf("parse %s: %w", configPath, err)
+	}
+	if temp == nil {
+		return fmt.Errorf("expected a JSON object in %s", configPath)
+	}
+	lastModTime, lastConfigSize, lastConfigHash = fi.ModTime(), fi.Size(), fingerprint
 	lastConfigCheck = time.Now()
-	if userConfig == nil {
-		userConfig = defaultUserConfig()
-	}
+	userConfig.WhitelistApps = temp.WhitelistApps
+	userConfig.BreakReminderEnabled = temp.BreakReminderEnabled
+	userConfig.BreakReminderMinutes = temp.BreakReminderMinutes
+	userConfig.AppTimeLimits = temp.AppTimeLimits
+	userConfig.PomodoroMinutes = temp.PomodoroMinutes
+	userConfig.SnoozeDurationMinutes = temp.SnoozeDurationMinutes
+	userConfig.CustomBrowsers = temp.CustomBrowsers
 
-	if data, err := readBoundedConfig(configPath); err == nil {
-		fingerprint := sha256.Sum256(data)
-		if !force && fingerprint == lastConfigHash {
-			lastModTime, lastConfigSize = fi.ModTime(), fi.Size()
-			return
-		}
-		var temp userConfigFile
-		if err := json.Unmarshal(data, &temp); err == nil {
-			lastModTime, lastConfigSize, lastConfigHash = fi.ModTime(), fi.Size(), fingerprint
-			userConfig.WhitelistApps = temp.WhitelistApps
-			userConfig.BreakReminderEnabled = temp.BreakReminderEnabled
-			userConfig.BreakReminderMinutes = temp.BreakReminderMinutes
-			userConfig.AppTimeLimits = temp.AppTimeLimits
-			userConfig.PomodoroMinutes = temp.PomodoroMinutes
-			userConfig.SnoozeDurationMinutes = temp.SnoozeDurationMinutes
-			userConfig.CustomBrowsers = temp.CustomBrowsers
-
-			// An absent key keeps the current value rather than decoding as
-			// "disabled".
-			if temp.IdleThresholdMinutes != nil {
-				userConfig.IdleThresholdMinutes = *temp.IdleThresholdMinutes
-			}
-			if temp.TrackWhileIdle != nil {
-				userConfig.TrackWhileIdle = *temp.TrackWhileIdle
-			}
-			userConfig.RedactTitles = temp.RedactTitles
-			userConfig.PrivacyMode = temp.PrivacyMode
-			// Overrides are replaced wholesale, never merged. The file omits
-			// them when they are empty, and a nil-check merge resurrected
-			// entries the file no longer had, so deleting an override in
-			// another process never took effect here.
-			userConfig.DisplayOverrides = temp.DisplayOverrides
-			userConfig.SiteOverrides = temp.SiteOverrides
-		} else {
-			log.Printf("WARN: failed to parse user config %s: %v", configPath, err)
-			return
-		}
-	} else {
-		log.Printf("WARN: failed to read user config %s: %v", configPath, err)
-		return
+	// Preserve idle preferences omitted by older config files.
+	if temp.IdleThresholdMinutes != nil {
+		userConfig.IdleThresholdMinutes = *temp.IdleThresholdMinutes
 	}
+	if temp.TrackWhileIdle != nil {
+		userConfig.TrackWhileIdle = *temp.TrackWhileIdle
+	}
+	userConfig.RedactTitles = temp.RedactTitles
+	userConfig.PrivacyMode = temp.PrivacyMode
+	// Replace both maps so that removing the last override takes effect.
+	userConfig.DisplayOverrides = temp.DisplayOverrides
+	userConfig.SiteOverrides = temp.SiteOverrides
 
 	if userConfig.AppTimeLimits == nil {
 		userConfig.AppTimeLimits = make(map[string]int)
@@ -213,6 +211,7 @@ func reloadFromDiskLocked(force bool) {
 		userConfig.IdleThresholdMinutes > MaxIdleThresholdMinutes {
 		userConfig.IdleThresholdMinutes = DefaultIdleThresholdMinutes
 	}
+	return nil
 }
 
 func readBoundedConfig(path string) ([]byte, error) {
@@ -338,7 +337,11 @@ func beginConfigUpdate() (func(), error) {
 		configMu.Unlock()
 		return nil, err
 	}
-	reloadFromDiskLocked(true)
+	if err := reloadFromDiskLocked(true); err != nil {
+		release()
+		configMu.Unlock()
+		return nil, fmt.Errorf("settings unchanged: %w", err)
+	}
 	configBeforeUpdate = cloneUserConfig(userConfig)
 	return func() {
 		configBeforeUpdate = nil
@@ -729,7 +732,9 @@ func privacyModeLocked() string {
 
 // GetPrivacyMode preserves legacy redact_titles when privacy_mode is absent.
 func GetPrivacyMode() string {
-	loadFromDisk()
+	if err := loadFromDisk(); err != nil {
+		return PrivacyModeStrict
+	}
 	configMu.RLock()
 	defer configMu.RUnlock()
 	return privacyModeLocked()
@@ -753,10 +758,7 @@ func SetPrivacyMode(mode string) error {
 // GetRedactTitles reports whether window titles are stored as a placeholder
 // instead of their text.
 func GetRedactTitles() bool {
-	loadFromDisk()
-	configMu.RLock()
-	defer configMu.RUnlock()
-	return privacyModeLocked() != PrivacyModeTitles
+	return GetPrivacyMode() != PrivacyModeTitles
 }
 
 // SetRedactTitles turns window-title redaction on or off.

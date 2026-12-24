@@ -64,6 +64,72 @@ func TestClockJumpCutsIntervalAndHoldsCleanupWithoutPausing(t *testing.T) {
 	}
 }
 
+func TestClockCorrectionKeepsElapsedActivityAndPresence(t *testing.T) {
+	for _, step := range []time.Duration{20 * time.Second, -20 * time.Second} {
+		t.Run(step.String(), func(t *testing.T) {
+			c := testController(t)
+			start := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+			sample := testClockSample(start.Add(19*time.Second).UTC(), 619, "boot")
+			c.readClockSample = func() (system.ClockSample, error) { return sample, nil }
+			c.tracker.now = func() time.Time { return sample.WallUTC.Local() }
+			c.observe(true)
+			c.reminders.setPresent(start, true)
+			s := activeSessionBetween(start)
+			s.SessionID, s.SliceID = "original", sliceID("original", start)
+			s.calendar, s.SiteKnown = locationCalendar(time.Local), true
+			c.tracker.currentSession = s
+
+			// Only one second elapsed. The backward case lands exactly on
+			// the original start, so a reused slice ID would lose activity.
+			corrected := start.Add(20*time.Second + step)
+			sample = testClockSample(corrected.UTC(), 620, "boot")
+			c.observe(false)
+			state := c.guard.State()
+			if c.guarded || state.Epoch != 0 || state.RetentionHold || storage.RetentionHeld() || !c.reminders.presentSince.Equal(start) {
+				t.Fatalf("correction interrupted tracking, reminders or cleanup: %+v", state)
+			}
+			if active, err := storage.GetActiveSession(); err != nil || active == nil || !active.StartTime.Equal(corrected) || active.AppID != s.AppID {
+				t.Fatalf("corrected activity = %+v, err = %v", active, err)
+			}
+
+			sample = testClockSample(corrected.Add(10*time.Second).UTC(), 630, "boot")
+			for _, command := range []string{"flush", "stop"} {
+				if res := c.handle(controllerCommand(command)); !res.OK || res.Error != "" {
+					t.Fatalf("%s after correction = %+v", command, res)
+				}
+				stats, err := storage.GetAppStatsInRange(s.Date, s.Date)
+				if err != nil || len(stats) != 1 || stats[0].TotalDurationSecs != 30 {
+					t.Fatalf("%s stats = %+v, err = %v, want exactly 30s", command, stats, err)
+				}
+			}
+			if count, err := storage.RejectedIntervalCount(); err != nil || count != 0 {
+				t.Fatalf("rejected intervals = %d, err = %v", count, err)
+			}
+		})
+	}
+}
+
+func TestClockCorrectionDuringSleepClosesAtLastObservation(t *testing.T) {
+	c := testController(t)
+	start := time.Date(2026, 12, 2, 12, 0, 0, 0, time.Local)
+	sample := testClockSample(start.Add(time.Minute).UTC(), 600, "boot")
+	c.readClockSample = func() (system.ClockSample, error) { return sample, nil }
+	c.observe(true)
+	c.tracker.currentSession = activeSessionBetween(start)
+	c.reminders.setPresent(start, true)
+
+	sample = testClockSample(sample.WallUTC.Add(80*time.Second), 660, "boot")
+	sample.UnbiasedTicks = 600 * clockTicksPerSecond
+	c.observe(false)
+	if c.tracker.currentSession != nil || !c.reminders.presentSince.IsZero() {
+		t.Fatal("sleep kept the foreground session or reminder running")
+	}
+	saved, err := storage.GetSessionsPaginated(10, 0, "", "")
+	if err != nil || len(saved) != 1 || saved[0].DurationSecs != 60 {
+		t.Fatalf("activity across sleep = %+v, err = %v", saved, err)
+	}
+}
+
 func TestLegacyClockWarningResumesFrozenTimerAndKeepsHistoryHold(t *testing.T) {
 	setupTestDB(t)
 	now := time.Date(2026, 12, 2, 11, 25, 43, 0, time.UTC)

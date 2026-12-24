@@ -145,10 +145,10 @@ func (control shutdownControl) prepare(directory string) error {
 	if coreapi.StopAccepted(stopErr) {
 		warning := stop.StopWarning(stopErr)
 		stopErr = control.waitForExit(directory, true, installerShutdownTimeout)
+		if warning != "" && control.stopWarn != nil {
+			control.stopWarn(warning)
+		}
 		if stopErr == nil {
-			if warning != "" && control.stopWarn != nil {
-				control.stopWarn(warning)
-			}
 			return nil
 		}
 	}
