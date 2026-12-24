@@ -157,6 +157,8 @@ function Invoke-SilentInstaller($path) {
 }
 
 function Invoke-Uninstall {
+    $registration = Get-ItemProperty -LiteralPath $uninstallKey -Name QuietUninstallString
+    Assert-Result ($registration.QuietUninstallString -ceq ('"{0}" /S' -f $uninstaller)) 'registered quiet uninstall points to the installed uninstaller with /S'
     Invoke-SilentInstaller $uninstaller
     # NSIS starts an uninstaller copy in TEMP, so the original process can
     # exit before cleanup completes.
